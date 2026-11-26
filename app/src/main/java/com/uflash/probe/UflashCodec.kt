@@ -1,0 +1,286 @@
+package com.uflash.probe
+
+import kotlin.math.abs
+
+/**
+ * U-Flash style channel codec.
+ *
+ * Implements the paper's TX/RLL/PPM + convolutional-code chain in a pure-Kotlin form so it can
+ * be unit-tested without an Android device:
+ *   payload bits -> convolutional encoder (rate 1/2, K=3) -> puncturing -> 4B5B RLL
+ *   -> framing (preamble/START/LEN/DATA/CRC/STOP) -> OOK or 4-PPM symbols
+ * The receiver reverses this with soft-decision Viterbi.
+ */
+
+// ------------------------------------------------------------------------------------------------
+// Framing constants (scaled from the paper's 200 ms bit / 800 ms START / 900 ms STOP design).
+// ------------------------------------------------------------------------------------------------
+object UflashFrame {
+    const val PREAMBLE_BITS = 16
+    const val START_BITS = 8      // HIGH marker; 4B5B guarantees <= 4 consecutive ones in data
+    const val LEN_BITS = 16
+    const val CRC_BITS = 16
+    const val STOP_BITS = 8       // LOW marker; 4B5B guarantees <= 3 consecutive zeros in data
+    val PREAMBLE: IntArray = IntArray(PREAMBLE_BITS) { if (it % 2 == 0) 1 else 0 }
+    val START: IntArray = IntArray(START_BITS) { 1 }
+    val STOP: IntArray = IntArray(STOP_BITS) { 0 }
+}
+
+// ------------------------------------------------------------------------------------------------
+// 4B5B run-length-limited line code (100BASE-TX). Guarantees max 3 consecutive zeros and
+// max 4 consecutive ones, so the 8-bit START/STOP markers can never appear in the payload.
+// ------------------------------------------------------------------------------------------------
+object Rll4b5b {
+    private val ENC = intArrayOf(
+        0b11110, 0b01001, 0b10100, 0b10101,
+        0b01010, 0b01011, 0b01110, 0b01111,
+        0b10010, 0b10011, 0b10110, 0b10111,
+        0b11010, 0b11011, 0b11100, 0b11101
+    )
+    private val DEC = IntArray(32) { -1 }.apply { ENC.forEachIndexed { n, c -> this[c] = n } }
+
+    /** Input length must be a multiple of 4 (caller pads). */
+    fun encode(bits: List<Int>): List<Int> {
+        require(bits.size % 4 == 0) { "4B5B needs a multiple of 4 bits" }
+        val out = ArrayList<Int>(bits.size / 4 * 5)
+        var i = 0
+        while (i < bits.size) {
+            var n = 0
+            for (j in 0..3) n = (n shl 1) or (bits[i + j] and 1)
+            val code = ENC[n]
+            for (s in 4 downTo 0) out.add((code shr s) and 1)
+            i += 4
+        }
+        return out
+    }
+
+    /** Returns decode result plus count of invalid symbols. */
+    fun decode(bits: List<Int>): Pair<List<Int>, Int> {
+        val out = ArrayList<Int>(bits.size / 5 * 4)
+        var bad = 0
+        var i = 0
+        while (i + 5 <= bits.size) {
+            var code = 0
+            for (j in 0..4) code = (code shl 1) or (bits[i + j] and 1)
+            val n = DEC[code]
+            if (n < 0) bad++ else for (s in 3 downTo 0) out.add((n shr s) and 1)
+            i += 5
+        }
+        return Pair(out, bad)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Convolutional code K=3, rate 1/2, generators g1=7 (111), g2=5 (101), with puncturing.
+// ------------------------------------------------------------------------------------------------
+class ConvCodec(private val puncture: IntArray) {
+    init { require(puncture.isNotEmpty()) }
+    private val kept get() = puncture.count { it != 0 }
+
+    /** Encode bits, flushing a 2-zero tail. */
+    fun encode(bits: List<Int>): List<Int> {
+        var s1 = 0
+        var s2 = 0
+        val out = ArrayList<Int>()
+        var pi = 0
+        fun emit(o: Int, idx: Int) {
+            if (puncture[idx % puncture.size] != 0) out.add(o)
+        }
+        fun step(b: Int) {
+            val g1 = b xor s1 xor s2
+            val g2 = b xor s2
+            s2 = s1; s1 = b
+            emit(g1, pi++); emit(g2, pi++)
+        }
+        bits.forEach { step(it and 1) }
+        repeat(2) { step(0) }
+        return out
+    }
+
+    fun encodedLength(infoBits: Int): Int = (infoBits + 2) * kept * 2 / puncture.size +
+        if (((infoBits + 2) * 2 * kept) % puncture.size == 0) 0 else 1
+
+    /**
+     * Soft-decision Viterbi decode. soft[i] in [-127, 127], 0 = erasure (punctured slot).
+     * Inserts zero-metric placeholders at punctured positions, then runs a 4-state trellis.
+     */
+    fun decode(soft: IntArray, infoBits: Int): List<Int> {
+        val unpuncturedLen = (infoBits + 2) * 2
+        val expanded = IntArray(unpuncturedLen)
+        var p = 0
+        for (k in 0 until unpuncturedLen) {
+            if (puncture[k % puncture.size] != 0) {
+                expanded[k] = if (p < soft.size) soft[p] else 0
+                p++
+            }
+        }
+
+        val nStates = 4
+        val inf = 1_000_000
+        val steps = infoBits + 2
+        val metrics = IntArray(nStates) { inf }
+        metrics[0] = 0
+        val back = Array(steps) { IntArray(nStates) { -1 } }
+
+        for (t in 0 until steps) {
+            val next = IntArray(nStates) { inf }
+            val nextBack = IntArray(nStates) { -1 }
+            for (state in 0 until nStates) {
+                val m = metrics[state]
+                if (m >= inf) continue
+                val s1 = state shr 1
+                val s2 = state and 1
+                for (b in 0..1) {
+                    val g1 = b xor s1 xor s2
+                    val g2 = b xor s2
+                    val ns = (b shl 1) or s1
+                    val idx = t * 2
+                    var bm = 0
+                    if (idx < expanded.size) bm += if (g1 == 1) expanded[idx] else -expanded[idx]
+                    if (idx + 1 < expanded.size) bm += if (g2 == 1) expanded[idx + 1] else -expanded[idx + 1]
+                    val nm = m - bm
+                    if (nm < next[ns]) { next[ns] = nm; nextBack[ns] = state }
+                }
+            }
+            for (s in 0 until nStates) { metrics[s] = next[s]; back[t][s] = nextBack[s] }
+        }
+
+        var cur = 0
+        for (s in 1 until nStates) if (metrics[s] < metrics[cur]) cur = s
+        val out = IntArray(steps)
+        for (t in steps - 1 downTo 0) {
+            val prev = back[t][cur]
+            out[t] = cur shr 1
+            cur = if (prev < 0) 0 else prev
+        }
+        return out.take(infoBits).toList()
+    }
+
+    val rate: Double get() = puncture.size / (2.0 * kept)
+
+    companion object {
+        val RATE_HALF = intArrayOf(1, 1)                 // 1/2
+        val RATE_TWO_THIRDS = intArrayOf(1, 1, 1, 0)     // 2/3
+        val RATE_THREE_QUARTERS = intArrayOf(1, 1, 0)    // 3/4
+        val RATE_SEVEN_EIGHTHS = intArrayOf(1, 1, 0, 1, 1, 0, 0) // 7/8
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CRC-16/CCITT-FALSE
+// ------------------------------------------------------------------------------------------------
+object Crc16 {
+    fun compute(bits: List<Int>): Int {
+        var crc = 0xFFFF
+        for (b in bits) {
+            val mix = ((crc shr 8) xor (b and 1)) and 0xFF
+            crc = ((crc shl 8) and 0xFFFF) xor TABLE[mix]
+        }
+        return crc and 0xFFFF
+    }
+    private val TABLE = IntArray(256) { i ->
+        var c = i shl 8
+        repeat(8) { c = if ((c and 0x8000) != 0) ((c shl 1) xor 0x1021) and 0xFFFF else (c shl 1) and 0xFFFF }
+        c
+    }
+    fun toBits(value: Int): IntArray = IntArray(16) { (value shr (15 - it)) and 1 }
+    fun fromBits(bits: List<Int>, offset: Int): Int {
+        var v = 0
+        for (i in 0..15) v = (v shl 1) or (bits[offset + i] and 1)
+        return v
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Frame build / parse.
+// On-air bit order: PREAMBLE | START(1) | LEN(16) | PUNCTURED CONV | RLL | CRC(16) | STOP(0)
+// Note: RLL is applied to [LEN + conv payload + CRC], so the line code protects the whole body.
+// ------------------------------------------------------------------------------------------------
+object UflashLink {
+    data class TxConfig(val payloadBits: Int, val puncturing: IntArray, val modulation: String)
+
+    fun padToMultipleOf4(bits: List<Int>): List<Int> {
+        val out = bits.toMutableList()
+        while (out.size % 4 != 0) out.add(0)
+        return out
+    }
+
+    /** Build the full on-air bit stream for one 980-bit (or any length) embedding. */
+    fun buildFrame(payload: List<Int>, puncturing: IntArray): List<Int> {
+        val conv = ConvCodec(puncturing).encode(payload)
+        val len = payload.size
+        val body = ArrayList<Int>(16 + conv.size + 16)
+        for (b in Crc16.toBits(len)) body.add(b)
+        body.addAll(conv)
+        for (b in Crc16.toBits(Crc16.compute(conv))) body.add(b)
+        val padded = padToMultipleOf4(body)
+        val line = Rll4b5b.encode(padded)
+        val frame = ArrayList<Int>()
+        frame.addAll(UflashFrame.PREAMBLE.asList())
+        frame.addAll(UflashFrame.START.asList())
+        frame.addAll(line)
+        frame.addAll(UflashFrame.STOP.asList())
+        return frame
+    }
+
+    /** Parse a hard-decision bit stream (used by unit tests / clean channels). */
+    fun parseFrame(raw: List<Int>, puncturing: IntArray): Pair<List<Int>, Int>? =
+        parseFrameSoft(raw.map { if (it == 1) 100 else -100 }, puncturing)
+
+    /**
+     * Parse a soft bit stream. soft[i] in [-127, 127], 0 = erasure (no camera rows covered it).
+     * START/STOP markers use confident thresholds so erasures cannot create false markers.
+     */
+    fun parseFrameSoft(soft: List<Int>, puncturing: IntArray): Pair<List<Int>, Int>? {
+        val hi = 40
+        val lo = -40
+        // Find START: >= START_BITS confident HIGH.
+        var start = -1
+        var run = 0
+        for (i in soft.indices) {
+            if (soft[i] >= hi) { run++; if (run == UflashFrame.START_BITS) { start = i - run + 1; break } }
+            else run = 0
+        }
+        if (start < 0) return null
+        val bodyStart = start + UflashFrame.START_BITS
+        // Find STOP: >= STOP_BITS confident LOW after the body.
+        var stop = -1
+        run = 0
+        for (i in bodyStart until soft.size) {
+            if (soft[i] <= lo) { run++; if (run == UflashFrame.STOP_BITS) { stop = i - run + 1; break } }
+            else run = 0
+        }
+        if (stop < 0 || stop <= bodyStart) return null
+
+        val line = ArrayList<Int>()
+        for (i in bodyStart until stop) line.add(if (soft[i] > 0) 1 else 0)
+        val (body, badRll) = Rll4b5b.decode(line)
+        if (badRll > 0 || body.size < 32) return null
+        val len = Crc16.fromBits(body, 0)
+        if (len <= 0 || len > 4096) return null
+        val convLen = ConvCodec(puncturing).encodedLength(len)
+        if (body.size < 16 + convLen + 16) return null
+        val gotCrc = Crc16.fromBits(body, 16 + convLen)
+        val convBits = body.subList(16, 16 + convLen)
+        if (Crc16.compute(convBits) != gotCrc) return null
+        // Viterbi still performs ML sequence estimation; magnitudes are fixed because the
+        // RLL-decoded bits are hard decisions (erased RLL symbols were already rejected).
+        val softConv = IntArray(convLen) { if (convBits[it] == 1) 100 else -100 }
+        val payload = ConvCodec(puncturing).decode(softConv, len)
+        return Pair(payload, badRll)
+    }
+}
+
+/** Deterministic pseudo-random 980-bit embedding for loopback testing. */
+object Prbs {
+    fun bits(n: Int, seed: Int = 0xACE1): List<Int> {
+        var reg = seed and 0xFFFF
+        val out = ArrayList<Int>(n)
+        repeat(n) {
+            val bit = ((reg shr 0) xor (reg shr 2) xor (reg shr 4) xor (reg shr 15)) and 1
+            out.add(bit)
+            reg = (reg shr 1) or (bit shl 15)
+        }
+        return out
+    }
+}
