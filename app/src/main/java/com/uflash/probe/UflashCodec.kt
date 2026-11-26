@@ -243,31 +243,42 @@ object UflashLink {
         }
         if (start < 0) return null
         val bodyStart = start + UflashFrame.START_BITS
-        // Find STOP: >= STOP_BITS confident LOW after the body.
-        var stop = -1
+        // Find the first 8-confident-LOW run. 4B5B limits the body to at most 3 trailing
+        // zeros, so the real STOP marker can start up to 3 bits after this run starts.
+        var stopRunStart = -1
         run = 0
         for (i in bodyStart until soft.size) {
-            if (soft[i] <= lo) { run++; if (run == UflashFrame.STOP_BITS) { stop = i - run + 1; break } }
-            else run = 0
+            if (soft[i] <= lo) {
+                if (run == 0) stopRunStart = i
+                run++
+                if (run == UflashFrame.STOP_BITS) break
+            } else run = 0
         }
-        if (stop < 0 || stop <= bodyStart) return null
+        if (stopRunStart < 0 || stopRunStart <= bodyStart) return null
 
-        val line = ArrayList<Int>()
-        for (i in bodyStart until stop) line.add(if (soft[i] > 0) 1 else 0)
-        val (body, badRll) = Rll4b5b.decode(line)
-        if (badRll > 0 || body.size < 32) return null
-        val len = Crc16.fromBits(body, 0)
-        if (len <= 0 || len > 4096) return null
-        val convLen = ConvCodec(puncturing).encodedLength(len)
-        if (body.size < 16 + convLen + 16) return null
-        val gotCrc = Crc16.fromBits(body, 16 + convLen)
-        val convBits = body.subList(16, 16 + convLen)
-        if (Crc16.compute(convBits) != gotCrc) return null
-        // Viterbi still performs ML sequence estimation; magnitudes are fixed because the
-        // RLL-decoded bits are hard decisions (erased RLL symbols were already rejected).
-        val softConv = IntArray(convLen) { if (convBits[it] == 1) 100 else -100 }
-        val payload = ConvCodec(puncturing).decode(softConv, len)
-        return Pair(payload, badRll)
+        for (z in 0..3) {
+            val stop = stopRunStart + z
+            if (stop + UflashFrame.STOP_BITS > soft.size) break
+            if ((stop until stop + UflashFrame.STOP_BITS).any { soft[it] >= hi }) continue
+
+            val line = ArrayList<Int>()
+            for (i in bodyStart until stop) line.add(if (soft[i] > 0) 1 else 0)
+            val (body, badRll) = Rll4b5b.decode(line)
+            if (badRll > 0 || body.size < 32) continue
+            val len = Crc16.fromBits(body, 0)
+            if (len <= 0 || len > 4096) continue
+            val convLen = ConvCodec(puncturing).encodedLength(len)
+            if (convLen <= 0 || body.size < 16 + convLen + 16) continue
+            val gotCrc = Crc16.fromBits(body, 16 + convLen)
+            val convBits = body.subList(16, 16 + convLen)
+            if (Crc16.compute(convBits) != gotCrc) continue
+
+            // Viterbi still performs ML sequence estimation; magnitudes are fixed because the
+            // RLL-decoded bits are hard decisions (erased RLL symbols were already rejected).
+            val softConv = IntArray(convLen) { if (convBits[it] == 1) 100 else -100 }
+            return Pair(ConvCodec(puncturing).decode(softConv, len), badRll)
+        }
+        return null
     }
 }
 

@@ -18,6 +18,7 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -43,6 +44,8 @@ class UflashRx(
     private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
     private var thread: HandlerThread? = null
+    private var decodeThread: HandlerThread? = null
+    private var decodeHandler: Handler? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
@@ -61,6 +64,10 @@ class UflashRx(
     private var onDecoded: ((List<Int>) -> Unit)? = null
     private var epochNs = -1L
     private var softBuf = ArrayList<Int>()
+    private data class RowSample(val t: Long, val luma: Int)
+    private val rowSamples = ArrayList<RowSample>()
+    @Volatile private var lockedT = -1L
+    @Volatile private var lockedScore = 0
     private val lumaWindow = ArrayDeque<Int>()
     private var ambientOffset = 0.0
     private var motionReject = 0
@@ -91,7 +98,9 @@ class UflashRx(
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
         epochNs = -1L
-        softBuf.clear(); lumaWindow.clear()
+        softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
+        lockedT = -1L; lockedScore = 0
+        lastDecodeTryMs = 0L
         motionReject = 0
 
         val c = cm.getCameraCharacteristics(cameraId)
@@ -108,11 +117,18 @@ class UflashRx(
         if (expRange != null) expNs = expNs.coerceIn(expRange.lower, expRange.upper)
         val isoV = if (isoRange != null) iso.coerceIn(isoRange.lower, isoRange.upper) else iso
         val frameNs = maxOf((1e9 / fps).toLong(), expNs + 100_000L)
-        log("RX camera $cameraId ${size.width}x${size.height} fps=$fps exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms")
+        // Maximum diopters (minimum focus distance) maximally defocuses a nearby LED,
+        // spreading its spot over many sensor rows so each bit window sees it.
+        val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val focusV = if (minFocus > 0f) minFocus else 0f
+        log("RX camera $cameraId ${size.width}x${size.height} fps=$fps exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms focus=${focusV}d")
 
         val ht = HandlerThread("uflashrx").also { it.start() }
         thread = ht
         val h = Handler(ht.looper)
+        val dt = HandlerThread("uflashdecode").also { it.start() }
+        decodeThread = dt
+        decodeHandler = Handler(dt.looper)
         val rd = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
         reader = rd
         rd.setOnImageAvailableListener({ r ->
@@ -132,29 +148,30 @@ class UflashRx(
         cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) {
                 device = d
-                @Suppress("DEPRECATION")
-                d.createCaptureSession(listOf(rd.surface), object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(s: CameraCaptureSession) {
-                        session = s
-                        val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                        b.addTarget(rd.surface)
-                        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
-                        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
-                        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-                        b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
-                        b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs)
-                        b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                        b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                        b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                        try {
-                            s.setRepeatingRequest(b.build(), metaCb, h)
-                            log("RX streaming. Point the TX flash at this camera.")
-                        } catch (e: Exception) { log("RX start failed: $e") }
-                    }
+                val configure = { s: CameraCaptureSession ->
+                    session = s
+                    val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                    b.addTarget(rd.surface)
+                    b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
+                    b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusV)
+                    b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                    b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
+                    b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs)
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                    b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                    try {
+                        s.setRepeatingRequest(b.build(), metaCb, h)
+                        log("RX streaming. Point the TX flash at this camera.")
+                    } catch (e: Exception) { log("RX start failed: $e") }
+                }
+                val cb = object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) = configure(s)
                     override fun onConfigureFailed(s: CameraCaptureSession) { log("RX configure failed") }
-                }, h)
+                }
+                d.createCaptureSession(listOf(rd.surface), cb, h)
             }
             override fun onDisconnected(d: CameraDevice) { log("RX disconnected"); d.close() }
             override fun onError(d: CameraDevice, e: Int) { log("RX error $e"); d.close() }
@@ -172,13 +189,16 @@ class UflashRx(
         try { device?.close() } catch (e: Exception) {}
         try { reader?.close() } catch (e: Exception) {}
         thread?.quitSafely()
+        decodeThread?.quitSafely()
         session = null; device = null; reader = null; thread = null
+        decodeThread = null; decodeHandler = null
         try { sm.unregisterListener(sensorListener) } catch (e: Exception) {}
         onDecoded = null
     }
 
     private var lastFrameNs = 0L
     private var lastStatusMs = 0L
+    private var lastDecodeTryMs = 0L
 
     private fun analyze(img: Image, h: Handler) {
         val ts = img.timestamp
@@ -192,55 +212,50 @@ class UflashRx(
         val w = img.width; val height = img.height
         val prof = rowProfile(plane.buffer, plane.rowStride, plane.pixelStride, w, height)
 
-        // Adaptive threshold: sliding window over row luma (paper: local mean/variance).
-        for (v in prof) {
-            lumaWindow.addLast(v.toInt())
-            if (lumaWindow.size > 600) lumaWindow.removeFirst()
+        // Adaptive threshold. A rolling-shutter frame contains only a few bright rows when
+        // the LED is on, so percentiles over a long window are dominated by dark rows and
+        // collapse to the fallback threshold. Use this frame's min/max instead: the LED
+        // stripes are the only bright rows in the ROI, so they define the high level.
+        val lo = (prof.minOrNull() ?: 0f).toDouble()
+        val hi = (prof.maxOrNull() ?: 0f).toDouble()
+        val frameSwing = hi - lo
+        // Only calibrate from frames that actually contain the LED. A dark frame's max is
+        // sensor noise (~17), and adapting to it would amplify that noise into a saturated
+        // HIGH decision. Keep the last good LED-derived threshold for dark frames instead.
+        if (hi >= 60.0) {
+            threshold = (lo + hi) / 2.0 + ambientOffset
+            swing = frameSwing
         }
-        if (lumaWindow.size >= 40) {
-            val sorted = lumaWindow.sorted()
-            val lo = sorted[(sorted.size * 0.10).toInt()].toDouble()
-            val hi = sorted[(sorted.size * 0.90).toInt().coerceAtMost(sorted.size - 1)].toDouble()
-            swing = hi - lo
-            threshold = if (swing >= 8.0) (lo + hi) / 2.0 + ambientOffset else 128.0 + ambientOffset
-            contrast = if (hi + lo > 0) (hi - lo) / (hi + lo) * 100.0 else 0.0
-        }
+        contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
 
-        // Map sensor rows to absolute time and extract one soft decision per bit period.
+        // The LED spot is only a few sensor rows high, and it stays at the same rows while the
+        // phones are still. One brightest-row sample per frame is therefore enough to represent
+        // the optical waveform, and it keeps even a 52 s frame small enough to retain in full.
+        // TX starts well after RX, so the preamble phase must be recovered from these samples.
+        var bestRow = 0
+        var bestVal = 0f
+        for (r in prof.indices) {
+            if (prof[r] > bestVal) { bestVal = prof[r]; bestRow = r }
+        }
         val rowNs = if (skewNs > 0) skewNs.toDouble() / height else (1e9 / 30.0 / height)
         if (epochNs < 0) epochNs = ts
         val frameStart = ts - epochNs
-        val frameEnd = frameStart + height * rowNs
-        val kStart = maxOf(0, (frameStart / bitPeriodNs).toInt())
-        val kEnd = minOf(4000, (frameEnd / bitPeriodNs).toInt() + 1)
-        if (kStart > softBuf.size) repeat(minOf(kStart - softBuf.size, 4000)) { softBuf.add(0) } // erasure gap
-        for (k in kStart..kEnd) {
-            if (k < softBuf.size) continue
-            val t0 = k * bitPeriodNs.toDouble()
-            val t1 = t0 + bitPeriodNs
-            val r0 = maxOf(0, ((t0 - frameStart) / rowNs).toInt())
-            val r1 = minOf(height - 1, ((t1 - frameStart) / rowNs).toInt())
-            var sum = 0.0; var cnt = 0
-            if (r0 <= r1) for (r in r0..r1) { sum += prof[r]; cnt++ }
-            val luma = if (cnt > 0) sum / cnt else threshold
-            val soft = if (swing > 0) ((luma - threshold) / (swing / 2.0) * 110.0) else 0.0
-            softBuf.add(max(-127, min(127, soft.toInt())))
-        }
-        if (softBuf.size > 4000) {
-            softBuf = ArrayList(softBuf.takeLast(2000))
-            epochNs = ts - 2000L * bitPeriodNs
+        rowSamples.add(RowSample(frameStart + (bestRow * rowNs).toLong(), bestVal.toInt()))
+        // ~200 s at 30 fps: plenty for the longest 980-bit frame at 35 ms/slot.
+        if (rowSamples.size > 6000) {
+            rowSamples.subList(0, rowSamples.size - 6000).clear()
         }
 
-        // Try to decode whenever a STOP marker could have arrived.
-        if (softBuf.size > 60) {
-            UflashLink.parseFrameSoft(softBuf, puncturing)?.let { (payload, _) ->
-                decodedCount++
-                lastDecoded = payload.joinToString("")
-                onDecoded?.invoke(payload)
-                softBuf.clear()
-                epochNs = ts
-                log("RX decoded frame #$decodedCount (${payload.size} bits)")
-            }
+        // Decode on a separate thread: the camera callback must not be blocked by the
+        // phase search, or ImageReader drops frames and creates artificial erasures.
+        val decodeNow = System.currentTimeMillis()
+        if (decodeNow - lastDecodeTryMs >= 1000 && swing > 0.0 && rowSamples.size >= 100) {
+            lastDecodeTryMs = decodeNow
+            val snapshot = ArrayList(rowSamples)
+            val thr = threshold
+            val sw = swing
+            val bp = bitPeriodNs
+            decodeHandler?.post { tryDecode(snapshot, thr, sw, bp, ts, h) }
         }
 
         val now = System.currentTimeMillis()
@@ -254,6 +269,129 @@ class UflashRx(
                     if (lastDecoded.length > 32) lastDecoded.take(32) + "…" else lastDecoded
                 ))
             }
+        }
+    }
+
+    private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
+        if (sw <= 0.0) return 0
+        val v = ((luma - thr) / (sw / 2.0) * 110.0).toInt()
+        return max(-127, min(127, v))
+    }
+
+    /** Strongest calibrated row sample inside [start, end), or an erasure if no rows cover it. */
+    private fun softForSlot(samples: List<RowSample>, start: Long, end: Long, thr: Double, sw: Double): Int {
+        if (samples.isEmpty() || end <= start) return 0
+        var lo = 0
+        var hi = samples.size - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (samples[mid].t < start) lo = mid + 1 else hi = mid - 1
+        }
+        if (lo >= samples.size || samples[lo].t >= end) return 0
+        var maxLuma = 0
+        var i = lo
+        while (i < samples.size && samples[i].t < end) {
+            if (samples[i].luma > maxLuma) maxLuma = samples[i].luma
+            i++
+        }
+        return softFromLuma(maxLuma, thr, sw)
+    }
+
+    /**
+     * Recover TX clock phase from the alternating preamble, then sample a full frame and
+     * hand it to the codec. TX begins 100 ms after its button press, so RX-relative bins
+     * are not valid; the preamble gives us the missing phase offset.
+     */
+    private fun tryDecode(
+        samples: List<RowSample>, thr: Double, sw: Double,
+        bp: Long, frameTs: Long, cameraHandler: Handler
+    ) {
+        if (sw <= 0.0 || samples.size < 100) return
+
+        val markerBits = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS
+        val needNs = markerBits.toLong() * bp
+        val lastT = samples.last().t
+        val firstT = samples.first().t
+
+        fun expected(k: Int): Int =
+            if (k < UflashFrame.PREAMBLE_BITS) (if (k % 2 == 0) 1 else -1) else 1
+
+        fun slotValue(t0: Long, k: Int): Int =
+            softForSlot(samples, t0 + k.toLong() * bp, t0 + (k + 1L) * bp, thr, sw)
+
+        fun scoreAt(t0: Long): Int {
+            var score = 0
+            for (k in 0 until markerBits) score += expected(k) * slotValue(t0, k)
+            return score
+        }
+
+        fun headOk(t0: Long): Boolean {
+            var erasures = 0
+            var mismatches = 0
+            for (k in 0 until markerBits) {
+                val v = slotValue(t0, k)
+                val e = expected(k)
+                if (v == 0) erasures++ else if (v * e < 0) mismatches++
+            }
+            return erasures <= 2 && mismatches <= 1
+        }
+
+        // Lock to the real preamble once. Re-searching the tail would eventually find a
+        // repeating PRBS pattern instead, because a 980-bit frame lasts much longer than
+        // the preamble and the payload is pseudo-random.
+        if (lockedT < 0L) {
+            if (lastT - firstT < needNs + bp) return
+            val coarse = maxOf(500_000L, bp / 4)
+            val fine = maxOf(10_000L, bp / 512)
+            var bestT = firstT
+            var bestScore = Int.MIN_VALUE
+            var t = firstT
+            while (t + needNs <= lastT) {
+                val sc = scoreAt(t)
+                if (sc > bestScore) { bestScore = sc; bestT = t }
+                t += coarse
+            }
+            val refineStart = maxOf(firstT, bestT - coarse)
+            val refineEnd = minOf(lastT - needNs, bestT + coarse)
+            t = refineStart
+            while (t <= refineEnd) {
+                val sc = scoreAt(t)
+                if (sc > bestScore) { bestScore = sc; bestT = t }
+                t += fine
+            }
+            if (bestScore < 900 || !headOk(bestT)) return
+            lockedT = bestT
+            lockedScore = bestScore
+            Log.d("UF_RX", "preamble lock t=$bestT score=$bestScore")
+        }
+
+        val t0 = lockedT
+        if (t0 < firstT || t0 > lastT) {
+            lockedT = -1L
+            lockedScore = 0
+            return
+        }
+        if (lastT < t0 + needNs) return
+
+        val maxBits = minOf(2500, ((lastT - t0) / bp).toInt() + 1)
+        if (maxBits < 40) return
+        val soft = ArrayList<Int>(maxBits)
+        for (k in 0 until maxBits) soft.add(slotValue(t0, k))
+        softBuf = soft
+
+        UflashLink.parseFrameSoft(soft, puncturing)?.let { (payload, _) ->
+            decodedCount++
+            lastDecoded = payload.joinToString("")
+            onDecoded?.invoke(payload)
+            val score = lockedScore
+            cameraHandler.post {
+                rowSamples.clear()
+                softBuf.clear()
+                epochNs = frameTs
+                lockedT = -1L
+                lockedScore = 0
+            }
+            log("RX decoded frame #$decodedCount (${payload.size} bits, lock=$score)")
         }
     }
 
