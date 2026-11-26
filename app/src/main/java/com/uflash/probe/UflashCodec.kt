@@ -68,6 +68,92 @@ object Rll4b5b {
         }
         return Pair(out, bad)
     }
+
+    /**
+     * As [decode], but an invalid 5-bit symbol is replaced by the nearest valid codeword when it
+     * is within 2 bits. Short-bit-period camera captures have a few single-bit 0->1 errors from
+     * adjacent LED strips; rejecting the whole frame on those is too strict, and the CRC still
+     * verifies the corrected result.
+     */
+    fun decodeCorrected(bits: List<Int>): Pair<List<Int>, Int> {
+        val out = ArrayList<Int>(bits.size / 5 * 4)
+        var uncorrectable = 0
+        var i = 0
+        while (i + 5 <= bits.size) {
+            var code = 0
+            for (j in 0..4) code = (code shl 1) or (bits[i + j] and 1)
+            var n = DEC[code]
+            if (n < 0) {
+                var bestD = 5
+                for (candidate in ENC.indices) {
+                    var d = 0
+                    for (j in 0..4) d += if (((ENC[candidate] shr (4 - j)) and 1) != ((code shr (4 - j)) and 1)) 1 else 0
+                    if (d < bestD) { bestD = d; n = candidate }
+                }
+                if (bestD > 2) { uncorrectable++; n = -1 }
+            }
+            if (n >= 0) for (s in 3 downTo 0) out.add((n shr s) and 1)
+            i += 5
+        }
+        return Pair(out, uncorrectable)
+    }
+
+    /**
+     * Maximum-likelihood 4B5B decode from soft values. Returns hard body bits and a soft value
+     * per bit whose magnitude is the cost gap to the runner-up codeword, so the Viterbi stage can
+     * repair the occasional group that was decoded to the wrong *valid* codeword.
+     */
+    fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>> {
+        val out = ArrayList<Int>(soft.size / 5 * 4)
+        val softOut = ArrayList<Int>(soft.size / 5 * 4)
+        var i = 0
+        while (i + 5 <= soft.size) {
+            val costs = LongArray(16)
+            for (candidate in ENC.indices) {
+                var cost = 0L
+                for (j in 0..4) {
+                    val b = (ENC[candidate] shr (4 - j)) and 1
+                    val s = soft[i + j]
+                    // s == 0 means "no camera observation"; it must be neutral, not a weak 1.
+                    cost += when {
+                        s == 0 -> 0L
+                        s > 0 -> if (b == 0) s.toLong() + 1 else 0L
+                        else -> if (b == 1) (-s).toLong() else 0L
+                    }
+                }
+                costs[candidate] = cost
+            }
+            // Soft MAP per data bit: min cost of all codewords carrying a 1 vs a 0.
+            // 4B5B has codewords one bit apart, so with an erasure the two can tie; emitting
+            // an erasure (soft 0) is far better than guessing, because the Viterbi stage
+            // resolves it from the convolutional parity instead.
+            val cost1 = LongArray(4) { Long.MAX_VALUE }
+            val cost0 = LongArray(4) { Long.MAX_VALUE }
+            for (candidate in ENC.indices) {
+                for (s in 0..3) {
+                    // The decoded nibble is the codeword *index*, not its 4 low bits.
+                    val b = (candidate shr (3 - s)) and 1
+                    if (b == 1) cost1[s] = minOf(cost1[s], costs[candidate])
+                    else cost0[s] = minOf(cost0[s], costs[candidate])
+                }
+            }
+            for (s in 0..3) {
+                when {
+                    cost1[s] < cost0[s] -> {
+                        out.add(1)
+                        softOut.add(minOf(127L, cost0[s] - cost1[s]).toInt())
+                    }
+                    cost0[s] < cost1[s] -> {
+                        out.add(0)
+                        softOut.add(-minOf(127L, cost1[s] - cost0[s]).toInt())
+                    }
+                    else -> { out.add(0); softOut.add(0) }
+                }
+            }
+            i += 5
+        }
+        return Pair(out, softOut)
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -199,6 +285,13 @@ object Crc16 {
 object UflashLink {
     data class TxConfig(val payloadBits: Int, val puncturing: IntArray, val modulation: String)
 
+    /** Reason the most recent parseFrameSoft call failed; useful for RX diagnostics. */
+    var lastFailure: String = ""
+    private fun fail(reason: String): Pair<List<Int>, Int>? {
+        lastFailure = reason
+        return null
+    }
+
     fun padToMultipleOf4(bits: List<Int>): List<Int> {
         val out = bits.toMutableList()
         while (out.size % 4 != 0) out.add(0)
@@ -231,54 +324,75 @@ object UflashLink {
      * Parse a soft bit stream. soft[i] in [-127, 127], 0 = erasure (no camera rows covered it).
      * START/STOP markers use confident thresholds so erasures cannot create false markers.
      */
-    fun parseFrameSoft(soft: List<Int>, puncturing: IntArray): Pair<List<Int>, Int>? {
+    fun parseFrameSoft(
+        soft: List<Int>, puncturing: IntArray, expectedBits: Int = -1,
+        knownStart: Int = -1, knownStop: Int = -1
+    ): Pair<List<Int>, Int>? {
         val hi = 40
         val lo = -40
-        // Find START: >= START_BITS confident HIGH.
-        var start = -1
-        var run = 0
-        for (i in soft.indices) {
-            if (soft[i] >= hi) { run++; if (run == UflashFrame.START_BITS) { start = i - run + 1; break } }
-            else run = 0
+        // A 30 fps camera observes only ~1 of every 1.1 short slots, so an erasure inside a
+        // marker run is common. When the receiver has locked the preamble it already knows
+        // exactly where START and STOP are; use those indices instead of searching for runs.
+        var start = knownStart
+        if (start < 0) {
+            start = -1
+            var run = 0
+            for (i in soft.indices) {
+                if (soft[i] >= hi) { run++; if (run == UflashFrame.START_BITS) { start = i - run + 1; break } }
+                else run = 0
+            }
+            if (start < 0) return fail("no START")
         }
-        if (start < 0) return null
         val bodyStart = start + UflashFrame.START_BITS
-        // Find the first 8-confident-LOW run. 4B5B limits the body to at most 3 trailing
-        // zeros, so the real STOP marker can start up to 3 bits after this run starts.
-        var stopRunStart = -1
-        run = 0
-        for (i in bodyStart until soft.size) {
-            if (soft[i] <= lo) {
-                if (run == 0) stopRunStart = i
-                run++
-                if (run == UflashFrame.STOP_BITS) break
-            } else run = 0
+        var stopRunStart = knownStop
+        if (stopRunStart < 0) {
+            // Find the first 8-confident-LOW run. 4B5B limits the body to at most 3 trailing
+            // zeros, so the real STOP marker can start up to 3 bits after this run starts.
+            stopRunStart = -1
+            var run = 0
+            for (i in bodyStart until soft.size) {
+                if (soft[i] <= lo) {
+                    if (run == 0) stopRunStart = i
+                    run++
+                    if (run == UflashFrame.STOP_BITS) break
+                } else run = 0
+            }
+            if (stopRunStart < 0 || stopRunStart <= bodyStart) return fail("no STOP")
         }
-        if (stopRunStart < 0 || stopRunStart <= bodyStart) return null
+        if (stopRunStart + UflashFrame.STOP_BITS > soft.size) return fail("truncated STOP")
 
+        var lastDetail = ""
         for (z in 0..3) {
             val stop = stopRunStart + z
             if (stop + UflashFrame.STOP_BITS > soft.size) break
             if ((stop until stop + UflashFrame.STOP_BITS).any { soft[it] >= hi }) continue
 
-            val line = ArrayList<Int>()
-            for (i in bodyStart until stop) line.add(if (soft[i] > 0) 1 else 0)
-            val (body, badRll) = Rll4b5b.decode(line)
-            if (badRll > 0 || body.size < 32) continue
+            val lineSoft = ArrayList<Int>()
+            for (i in bodyStart until stop) lineSoft.add(soft[i])
+            val (body, bodySoft) = Rll4b5b.decodeSoft(lineSoft)
+            val badRll = 0
+            lastDetail = "z=$z badRll=$badRll body=${body.size}"
+            if (body.size < 32) continue
             val len = Crc16.fromBits(body, 0)
-            if (len <= 0 || len > 4096) continue
-            val convLen = ConvCodec(puncturing).encodedLength(len)
+            val infoBits = if (expectedBits > 0) expectedBits else len
+            lastDetail += " len=$len info=$infoBits"
+            if (expectedBits <= 0 && (len <= 0 || len > 4096)) continue
+            val convLen = ConvCodec(puncturing).encodedLength(infoBits)
+            lastDetail += " convLen=$convLen"
             if (convLen <= 0 || body.size < 16 + convLen + 16) continue
             val gotCrc = Crc16.fromBits(body, 16 + convLen)
-            val convBits = body.subList(16, 16 + convLen)
-            if (Crc16.compute(convBits) != gotCrc) continue
+            // Let Viterbi use the RLL confidence to repair groups that mapped to the wrong
+            // valid codeword, then verify by re-encoding the recovered payload.
+            val softConv = IntArray(convLen) { bodySoft[16 + it] }
+            val payload = ConvCodec(puncturing).decode(softConv, infoBits)
+            val reencoded = ConvCodec(puncturing).encode(payload)
+            lastDetail += " crc=${Crc16.compute(reencoded).toString(16)}/${gotCrc.toString(16)}"
+            if (Crc16.compute(reencoded) != gotCrc) continue
 
-            // Viterbi still performs ML sequence estimation; magnitudes are fixed because the
-            // RLL-decoded bits are hard decisions (erased RLL symbols were already rejected).
-            val softConv = IntArray(convLen) { if (convBits[it] == 1) 100 else -100 }
-            return Pair(ConvCodec(puncturing).decode(softConv, len), badRll)
+            UflashLink.lastFailure = ""
+            return Pair(payload, badRll)
         }
-        return null
+        return fail("body/LEN/CRC rejected (start=$start stopRun=$stopRunStart) $lastDetail")
     }
 }
 
