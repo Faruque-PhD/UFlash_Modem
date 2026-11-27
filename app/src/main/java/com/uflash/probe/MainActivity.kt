@@ -54,6 +54,17 @@ class MainActivity : Activity() {
         ConvCodec.RATE_SEVEN_EIGHTHS
     )
     private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 6L).coerceIn(2L, 200L)
+    private val modulation get() = spMod.selectedItem?.toString() ?: "OOK"
+
+    /**
+     * 4-PPM experiment: the 30 fps receiver only observes every other 17 ms sub-slot, so the
+     * verified 7/8 FEC cannot repair the resulting erasures. Force rate 1/2 for PPM only.
+     * OOK keeps the user-selected FEC and the verified 35 ms path.
+     */
+    private val effectivePuncturing get() =
+        if (modulation == "4-PPM") ConvCodec.RATE_HALF else punctureFor[spFec.selectedItemPosition]
+    private val effectiveFecLabel get() =
+        if (modulation == "4-PPM") "1/2 (forced for PPM test)" else fecOptions[spFec.selectedItemPosition]
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,7 +121,7 @@ class MainActivity : Activity() {
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
-        root.addView(label("Bit period / FEC / modulation must match TX."))
+        root.addView(label("Bit period / FEC / modulation must match TX. 4-PPM forces FEC 1/2 for this test."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop() }, weight())
@@ -161,11 +172,11 @@ class MainActivity : Activity() {
     private fun send() {
         val payload = payloadBits()
         lastSent = payload
-        val punc = punctureFor[spFec.selectedItemPosition]
-        val mod = spMod.selectedItem.toString()
+        val punc = effectivePuncturing
+        val mod = modulation
         val frame = UflashLink.buildFrame(payload, punc)
         val est = frame.size * bitPeriod
-        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${est / 1000.0}s @ ${1000.0 / bitPeriod} bps, FEC=${fecOptions[spFec.selectedItemPosition]}")
+        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${est / 1000.0}s @ ${1000.0 / bitPeriod} bps, FEC=${effectiveFecLabel}")
         Thread {
             val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
                 runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
@@ -175,13 +186,13 @@ class MainActivity : Activity() {
     }
 
     private fun startRx() {
-        val punc = punctureFor[spFec.selectedItemPosition]
+        val punc = effectivePuncturing
         rx.start(
             camIds[rxSpinner.selectedItemPosition],
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc, spMod.selectedItem.toString()
+            bitPeriod, punc, modulation
         ) { bits ->
             runOnUiThread {
                 val ber = if (lastSent.size == bits.size && lastSent.isNotEmpty())
