@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Bundle
+import android.util.Log
 import android.text.InputType
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -32,6 +33,7 @@ class MainActivity : Activity() {
     private lateinit var decodedView: TextView
     private lateinit var progress: ProgressBar
     private lateinit var tx: UflashTx
+    private lateinit var spatialTx: SpatialTx
     private lateinit var rx: UflashRx
     private lateinit var rxSpinner: Spinner
     private var camIds: List<String> = emptyList()
@@ -55,6 +57,11 @@ class MainActivity : Activity() {
     )
     private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 6L).coerceIn(2L, 200L)
     private val modulation get() = spMod.selectedItem?.toString() ?: "OOK"
+    private val spatialBars get() = when (modulation) {
+        "Screen 4-bar" -> 4
+        "Screen 8-bar" -> 8
+        else -> 0
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,6 +69,7 @@ class MainActivity : Activity() {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         camIds = cm.cameraIdList.toList()
         tx = UflashTx(this) { s -> log(s) }
+        spatialTx = SpatialTx(this) { s -> log(s) }
         rx = UflashRx(this, { s -> setStatus(s) }, { s -> log(s) })
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
@@ -84,7 +92,7 @@ class MainActivity : Activity() {
         root.addView(rowGen)
 
         spFec = spinner(fecOptions); spFec.setSelection(3)
-        spMod = spinner(listOf("OOK", "4-PPM"))
+        spMod = spinner(listOf("OOK", "4-PPM", "Screen 4-bar", "Screen 8-bar"))
         val rowCfg = LinearLayout(this)
         rowCfg.addView(spFec, weight()); rowCfg.addView(spMod, weight())
         root.addView(label("FEC / modulation:")); root.addView(rowCfg)
@@ -93,7 +101,7 @@ class MainActivity : Activity() {
         root.addView(label("Bit period (ms) - 6 ms ~ 167 bps, 5 ms ~ 200 bps:")); root.addView(etBitMs)
         val rowTx = LinearLayout(this)
         rowTx.addView(button("TX: Send embedding") { send() }, weight())
-        rowTx.addView(button("Stop TX") { tx.cancel = true }, weight())
+        rowTx.addView(button("Stop TX") { tx.cancel = true; spatialTx.cancel = true }, weight())
         root.addView(rowTx)
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         root.addView(progress)
@@ -111,7 +119,7 @@ class MainActivity : Activity() {
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
-        root.addView(label("Bit period / FEC / modulation must match TX. 4-PPM test uses 35ms sub-slots (2x slower)."))
+        root.addView(label("Bit period / FEC / modulation must match TX. 4-PPM uses 35ms sub-slots (2x slower). Screen modes use 30fps frames; point TX screen at RX camera."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop() }, weight())
@@ -164,14 +172,32 @@ class MainActivity : Activity() {
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
         val frame = UflashLink.buildFrame(payload, punc)
+        Log.d("UF_TX", "frameBits=${frame.joinToString("")}")
         // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
-        val onAirMs = if (mod == "4-PPM") frame.size * 2L * bitPeriod else frame.size * bitPeriod
-        val bps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
+        // Screen modes serialize N bits per 30 fps camera frame instead of one bit per slot.
+        val bars = spatialBars
+        val fps = etFps.text.toString().toIntOrNull()?.coerceIn(1, 120) ?: 30
+        val onAirMs = when {
+            bars > 0 -> Math.ceil(frame.size / bars.toDouble()).toLong() * 1000L / fps
+            mod == "4-PPM" -> frame.size * 2L * bitPeriod
+            else -> frame.size * bitPeriod
+        }
+        val bps = when {
+            bars > 0 -> bars * fps.toDouble()
+            mod == "4-PPM" -> 2000.0 / (4L * bitPeriod)
+            else -> 1000.0 / bitPeriod
+        }
         log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s @ $bps bps, FEC=${fecOptions[spFec.selectedItemPosition]}")
         Thread {
-            val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
-                runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
-            })
+            val ms = if (bars > 0) {
+                spatialTx.transmit(frame, bars, fps) { done, total ->
+                    runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
+                }
+            } else {
+                tx.transmit(frame, bitPeriod, mod) { done, total ->
+                    runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
+                }
+            }
             log("TX done in ${ms}ms")
         }.start()
     }

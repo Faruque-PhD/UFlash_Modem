@@ -49,7 +49,8 @@ class UflashRx(
     companion object {
         /**
          * Camera2 high-speed sessions crash this Samsung HAL, and the legacy Camera1 preview
-         * range stops at 30 fps. Stay on the working 30 fps YUV path.
+         * range stops at 30 fps. The GL/Camera1 90 fps experiment returned blank frames, so
+         * stay on the working 30 fps YUV path.
          */
         const val USE_HIGH_SPEED = false
 
@@ -94,6 +95,23 @@ class UflashRx(
     private var stripRow = -1.0
     @Volatile private var decodeBusy = false
     private val lumaWindow = ArrayDeque<Int>()
+    /** Spatial mode: N soft bits per camera frame, serialized into the normal frame parser. */
+    private val spatialSoft = ArrayList<Int>()
+    private val rowProfiles = ArrayDeque<FloatArray>()
+    private val colProfiles = ArrayDeque<FloatArray>()
+    private var spatialRoiStart = -1
+    private var spatialRoiEnd = -1
+    private var spatialRoiFrozen = false
+    private var spatialAxis = -1   // 0 = sensor rows, 1 = sensor columns
+    private var spatialBandCenters = intArrayOf()
+    private var spatialBandHalf = 0
+    private val hotCenters = ArrayDeque<Int>()
+    private val bandLumaHist = List(8) { ArrayDeque<Int>() }
+    private var spatialFrameCount = 0
+    private var spatialDebugFrames = 0
+    private var spatialPreambleSeen = 0
+    private var spatialStarted = false
+    private var spatialStartFrame = -1
     private var ambientOffset = 0.0
     private var motionReject = 0
 
@@ -126,7 +144,12 @@ class UflashRx(
         bitPeriodNs = bitPeriodMs * 1_000_000L
         subPeriodNs = maxOf(1L, bitPeriodMs) * 1_000_000L
         epochNs = -1L
-        softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
+        softBuf.clear(); rowSamples.clear(); lumaWindow.clear(); spatialSoft.clear()
+        rowProfiles.clear(); colProfiles.clear(); spatialRoiStart = -1; spatialRoiEnd = -1; spatialRoiFrozen = false; spatialAxis = -1
+        spatialBandCenters = intArrayOf(); spatialBandHalf = 0; hotCenters.clear()
+        bandLumaHist.forEach { it.clear() }
+        spatialFrameCount = 0; spatialPreambleSeen = 0; spatialStarted = false
+        spatialStartFrame = -1
         lockedT = -1L; lockedScore = 0
         decodedCount = 0
         stripRow = -1.0
@@ -248,19 +271,30 @@ class UflashRx(
                         session = s
                         val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                         b.addTarget(rd!!.surface)
-                        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
-                        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusV)
-                        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-                        b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
-                        b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs)
-                        b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                        b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                        if (modulation.startsWith("Screen")) {
+                            // Screen bars need a focused image with distinct stripes. Let AE/AF
+                            // settle normally; fixed exposure/ISO is far too dark on these phones.
+                            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                        } else {
+                            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
+                            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusV)
+                            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoV)
+                            b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs)
+                            b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                            b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                        }
                         b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                         try {
                             s.setRepeatingRequest(b.build(), metaCb, h)
-                            log("RX streaming. Point the TX flash at this camera.")
+                            log(if (modulation.startsWith("Screen"))
+                                "RX streaming spatial. Point the TX screen at this camera."
+                            else "RX streaming. Point the TX flash at this camera.")
                         } catch (e: Exception) { log("RX start failed: $e") }
                     }
                     val cb = object : CameraCaptureSession.StateCallback() {
@@ -313,6 +347,12 @@ class UflashRx(
         thread?.quitSafely()
         decodeThread?.quitSafely()
         decodeBusy = false
+        spatialSoft.clear(); rowProfiles.clear(); colProfiles.clear()
+        spatialRoiStart = -1; spatialRoiEnd = -1; spatialRoiFrozen = false; spatialAxis = -1
+        spatialBandCenters = intArrayOf(); spatialBandHalf = 0; hotCenters.clear()
+        bandLumaHist.forEach { it.clear() }
+        spatialFrameCount = 0; spatialDebugFrames = 0
+        spatialPreambleSeen = 0; spatialStarted = false; spatialStartFrame = -1
         session = null; device = null; reader = null; glReader = null; thread = null
         decodeThread = null; decodeHandler = null
         try { sm.unregisterListener(sensorListener) } catch (e: Exception) {}
@@ -325,19 +365,30 @@ class UflashRx(
 
     private fun analyze(img: Image, h: Handler) {
         val plane = img.planes[0]
+        val colProf = if (modulation.startsWith("Screen")) {
+            colProfile(plane.buffer, plane.rowStride, plane.pixelStride, img.width, img.height)
+        } else null
         analyzeProfile(
             rowProfile(plane.buffer, plane.rowStride, plane.pixelStride, img.width, img.height),
-            img.timestamp, img.height, h)
+            img.timestamp, img.height, h, colProf)
     }
 
     /** Shared rolling-shutter analyser for YUV frames and GL/RGBA high-speed frames. */
-    private fun analyzeProfile(prof: FloatArray, ts: Long, height: Int, h: Handler) {
+    private fun analyzeProfile(
+        prof: FloatArray, ts: Long, height: Int, h: Handler,
+        colProf: FloatArray? = null
+    ) {
         if (motionReject > 0) { motionReject--; return } // IMU gating: drop blurred frame
         if (lastFrameNs > 0) {
             val dt = (ts - lastFrameNs) / 1e6
             if (dt in 1.0..500.0) fpsEst = fpsEst * 0.9 + (1000.0 / dt) * 0.1
         }
         lastFrameNs = ts
+
+        if (modulation.startsWith("Screen")) {
+            analyzeSpatial(prof, colProf, ts, height, h)
+            return
+        }
 
         // Adaptive threshold. A rolling-shutter frame contains only a few bright rows when
         // the LED is on, so percentiles over a long window are dominated by dark rows and
@@ -418,6 +469,444 @@ class UflashRx(
                 ))
             }
         }
+    }
+
+    /**
+     * Spatial mode: each camera frame contributes one soft bit per TX screen bar. The bits are
+     * appended in bar order to [spatialSoft], which is exactly the serial OOK frame stream, so
+     * the existing frame parser can be reused without any change to CRC/RLL/FEC.
+     *
+     * The TX screen does not necessarily fill the sensor. Rows are therefore calibrated from
+     * their luma range over recent frames: rows that alternate with the bars have a large range,
+     * while the room/background and the bottom bezel stay nearly constant. The longest such run
+     * is the screen image, and the bars are sampled inside it rather than at fixed fractions of
+     * the whole sensor.
+     */
+    private fun analyzeSpatial(
+        prof: FloatArray, colProf: FloatArray?, ts: Long, height: Int, h: Handler
+    ) {
+        val bars = if (modulation == "Screen 4-bar") 4 else 8
+        rowProfiles.addLast(prof.copyOf())
+        if (rowProfiles.size > 75) rowProfiles.removeFirst()
+        if (colProf != null) {
+            colProfiles.addLast(colProf.copyOf())
+            if (colProfiles.size > 75) colProfiles.removeFirst()
+        }
+
+        // A screen edge gives a large luma range on both axes, but only the bar axis forms
+        // repeated bright bands. Score both axes from their recent maximum-luma profile and
+        // prefer the one that actually resolves the expected number of bars.
+        val rowScore = brightRunCount(rowProfiles, prof.size, bars)
+        val colScore = if (colProf != null) brightRunCount(colProfiles, colProf.size, bars) else -1
+        // The transmitter draws horizontal bars; after the latest realignment the receiver
+        // sees them on sensor rows. Keep the row axis stable while calibrating.
+        val axis = 0
+        val axisProf = if (axis == 1) colProf!! else prof
+        val axisHist = if (axis == 1) colProfiles else rowProfiles
+        val axisLen = axisProf.size
+        val axisName = if (axis == 1) "cols" else "rows"
+        if (spatialAxis != axis) {
+            spatialAxis = axis
+            spatialRoiStart = -1; spatialRoiEnd = -1; spatialRoiFrozen = false
+            spatialBandCenters = intArrayOf(); spatialBandHalf = 0; hotCenters.clear()
+            bandLumaHist.forEach { it.clear() }
+            spatialSoft.clear(); spatialPreambleSeen = 0; spatialStarted = false
+            Log.d("UF_RX", "spatial axis switched to $axisName (rowScore=$rowScore colScore=$colScore)")
+        }
+
+        // AE keeps changing the apparent screen bounds. Freeze the ROI after the first
+        // sufficiently wide detection; later detections often expand to the whole sensor and
+        // move the sampled centers off the actual bars.
+        val detectedRoi = if (spatialRoiStart >= 0 && spatialRoiFrozen) {
+            Pair(spatialRoiStart, spatialRoiEnd)
+        } else detectSpatialRoi(axisHist, axisLen)
+        if (detectedRoi == null) {
+            if (spatialDebugFrames++ % 30 == 0) {
+                Log.d("UF_RX", "spatial ROI: waiting for screen bars ($axisName=$axisLen) " +
+                    "range=${(axisProf.maxOrNull() ?: 0f).toInt()}..${(axisProf.minOrNull() ?: 0f).toInt()} " +
+                    "profMax=${(prof.maxOrNull() ?: 0f).toInt()} colMax=${colProf?.let { (it.maxOrNull() ?: 0f).toInt() } ?: -1}")
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastStatusMs >= 250) {
+                lastStatusMs = now
+                h.post {
+                    status(String.format(Locale.US,
+                        "RX  %.1f fps | calibrating spatial ROI | frames %d",
+                        fpsEst, spatialFrameCount))
+                }
+            }
+            return
+        }
+
+        val roiStart = detectedRoi.first
+        val roiEnd = detectedRoi.second
+        if (spatialRoiStart < 0 ||
+            (!spatialRoiFrozen && (
+                Math.abs(roiStart - spatialRoiStart) > axisLen / 20 ||
+                Math.abs(roiEnd - spatialRoiEnd) > axisLen / 20))) {
+            spatialRoiStart = roiStart
+            spatialRoiEnd = roiEnd
+            spatialSoft.clear()
+            val width = roiEnd - roiStart + 1
+            if (!spatialRoiFrozen && width >= axisLen * 2 / 3) {
+                spatialRoiFrozen = true
+                Log.d("UF_RX", "spatial ROI frozen: $axisName=$roiStart..$roiEnd of $axisLen")
+            } else {
+                Log.d("UF_RX", "spatial ROI calibrated: $axisName=$roiStart..$roiEnd of $axisLen")
+            }
+        }
+
+        var lo: Double = threshold - swing / 2.0
+        var hi: Double = threshold + swing / 2.0
+        if (!spatialStarted) {
+            lo = Double.MAX_VALUE
+            hi = -Double.MAX_VALUE
+            for (p in axisHist) {
+                for (y in spatialRoiStart..spatialRoiEnd) {
+                    val v = p[y].toDouble()
+                    if (v < lo) lo = v
+                    if (v > hi) hi = v
+                }
+            }
+            if (hi < 60f) return
+            val frameSwing = (hi - lo).toDouble()
+            threshold = lo + 0.50 * frameSwing
+            swing = frameSwing
+            contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
+        }
+
+        if (!spatialStarted && spatialBandCenters.size != bars) {
+            val hot = detectOneHotCenter(axisProf, axisLen)
+            if (hot != null) {
+                // The same bar is visible for several camera frames. Keep only distinct centers
+                // so one slow sweep produces exactly one entry per bar.
+                val minGap = axisLen / (bars * 3)
+                if (hotCenters.none { abs(it - hot) < minGap }) hotCenters.addLast(hot)
+                if (hotCenters.size > bars * 2 + 2) hotCenters.removeFirst()
+                val cal = calibratedHotCenters(bars)
+                if (cal != null) {
+                    spatialBandCenters = cal.first
+                    spatialBandHalf = cal.second
+                    hotCenters.clear()
+                    Log.d("UF_RX", "spatial bars calibrated from one-hot sweep: centers=${cal.first.joinToString(",")} half=${cal.second}")
+                }
+            } else {
+                hotCenters.clear()
+            }
+            if (spatialBandCenters.size != bars) {
+                val detected = detectSpatialBands(axisProf, bars, spatialRoiStart, spatialRoiEnd)
+                if (detected != null) {
+                    spatialBandCenters = detected.first
+                    spatialBandHalf = detected.second
+                    Log.d("UF_RX", "spatial bands detected from current profile: centers=${detected.first.joinToString(",")} half=${detected.second}")
+                }
+            }
+        }
+        val band = (spatialRoiEnd - spatialRoiStart + 1).toDouble() / bars
+        val half = if (spatialBandCenters.size == bars) spatialBandHalf
+                   else maxOf(2, (band * 0.30).toInt())
+        val bandLumas = StringBuilder()
+        val wordSoft = ArrayList<Int>(bars)
+        for (i in 0 until bars) {
+            val center = if (spatialBandCenters.size == bars) spatialBandCenters[i]
+                         else (spatialRoiStart + (i + 0.5) * band).toInt()
+            var sum = 0.0
+            var n = 0
+            for (y in maxOf(0, center - half)..minOf(axisLen - 1, center + half)) {
+                sum += axisProf[y]; n++
+            }
+            val lum = if (n > 0) (sum / n).toInt() else lo.toInt()
+            if (i > 0) bandLumas.append(',')
+            bandLumas.append(lum)
+
+            // AE changes the whole-frame brightness from one camera frame to the next, so a
+            // single global threshold misclassifies dim bars. Track a short per-bar min/max
+            // instead; fall back to the global threshold until both bit levels are observed.
+            val hist = bandLumaHist[i]
+            hist.addLast(lum)
+            if (hist.size > 60) hist.removeFirst()
+            val barLo = hist.minOrNull() ?: lo.toInt()
+            val barHi = hist.maxOrNull() ?: hi.toInt()
+            if (hist.size >= 12 && barHi - barLo >= 25) {
+                wordSoft.add(softFromLuma(lum, (barLo + barHi) / 2.0, (barHi - barLo).toDouble()))
+            } else {
+                wordSoft.add(softFromLuma(lum, threshold, swing))
+            }
+        }
+        spatialFrameCount++
+
+        // The frame is PREAMBLE (alternating bars) | START (all bars white) | body. Use that
+        // distinctive transition to discard camera frames captured before TX began; otherwise
+        // the parser sees a false START in the static app UI.
+        val allHigh = wordSoft.all { it >= 40 }
+        val alternating = wordSoft.indices.all { i ->
+            if (i % 2 == 0) wordSoft[i] >= 0 else wordSoft[i] <= 0
+        } || wordSoft.indices.all { i ->
+            if (i % 2 == 0) wordSoft[i] <= 0 else wordSoft[i] >= 0
+        }
+        if (!spatialStarted) {
+            if (alternating) {
+                spatialPreambleSeen++
+                spatialSoft.clear()
+            } else if (allHigh && spatialPreambleSeen > 0) {
+                spatialStarted = true
+                spatialStartFrame = spatialFrameCount
+                spatialSoft.clear()
+                // Insert a known preamble placeholder so parseFrameSoft's START index remains
+                // PREAMBLE_BITS; the observed all-white word is the real START marker.
+                repeat(UflashFrame.PREAMBLE_BITS) { spatialSoft.add(0) }
+                spatialSoft.addAll(wordSoft)
+                spatialPreambleSeen = 0
+                Log.d("UF_RX", "spatial START locked frame=$spatialFrameCount word=$bandLumas")
+            } else {
+                if (!allHigh) spatialPreambleSeen = 0
+                spatialSoft.clear()
+            }
+        } else {
+            spatialSoft.addAll(wordSoft)
+            if (spatialSoft.size > 20_000) {
+                spatialSoft.subList(0, spatialSoft.size - 16_000).clear()
+            }
+        }
+
+        if (spatialStarted) {
+            val softStr = wordSoft.joinToString("") { if (it >= 40) "1" else if (it <= -40) "0" else "." }
+            val preambleWords = UflashFrame.PREAMBLE_BITS / bars
+            Log.d("UF_RX", "spatial word frame=$spatialFrameCount idx=${spatialFrameCount - spatialStartFrame + preambleWords} bits=$softStr lumas=$bandLumas")
+        }
+        if (true) {
+            val profSample = StringBuilder()
+            for (j in 0 until 64) {
+                val y = (j * (height - 1) / 63)
+                if (j > 0) profSample.append(',')
+                profSample.append(prof[y].toInt())
+            }
+            val softStr = wordSoft.joinToString("") { if (it >= 40) "1" else if (it <= -40) "0" else "." }
+            val colSample = StringBuilder()
+            if (colProf != null) {
+                for (j in 0 until 64) {
+                    val x = (j * (colProf.size - 1) / 63)
+                    if (j > 0) colSample.append(',')
+                    colSample.append(colProf[x].toInt())
+                }
+            }
+            Log.d("UF_RX", "spatial axis=$axisName rowS=$rowScore colS=$colScore prof=$profSample col=$colSample ROI=${spatialRoiStart}..${spatialRoiEnd} centers=${spatialBandCenters.joinToString(",")} half=$spatialBandHalf bands=$bandLumas soft=$softStr thr=${threshold.toInt()} sw=${swing.toInt()} started=$spatialStarted")
+        }
+
+        val now = System.currentTimeMillis()
+        if (!decodeBusy && now - lastDecodeTryMs >= 300 && swing > 0.0 && spatialSoft.size >= 40) {
+            lastDecodeTryMs = now
+            decodeBusy = true
+            val snapshot = ArrayList(spatialSoft)
+            decodeHandler?.post {
+                try {
+                    val parsed = UflashLink.parseFrameSoft(snapshot, puncturing, -1)
+                    if (parsed != null) {
+                        decodedCount++
+                        lastDecoded = parsed.first.joinToString("")
+                        onDecoded?.invoke(parsed.first)
+                        log("RX decoded frame #$decodedCount (${parsed.first.size} bits, spatial $bars-bar frame=$spatialFrameCount)")
+                        h.post {
+                            spatialSoft.clear()
+                            spatialPreambleSeen = 0
+                            spatialStarted = false
+                            rowSamples.clear()
+                            softBuf.clear()
+                        }
+                    } else {
+                        Log.d("UF_RX", "spatial parse fail: ${UflashLink.lastFailure} soft=${spatialSoft.size}")
+                    }
+                } finally {
+                    decodeBusy = false
+                }
+            } ?: run { decodeBusy = false }
+        }
+
+        if (now - lastStatusMs >= 250) {
+            lastStatusMs = now
+            h.post {
+                status(String.format(
+                    Locale.US,
+                    "RX  %.1f fps | thr %.0f | swing %.0f | contrast %.0f%% | spatial bits %d | decoded %d\nlast: %s",
+                    fpsEst, threshold, swing, contrast, spatialSoft.size, decodedCount,
+                    if (lastDecoded.length > 32) lastDecoded.take(32) + "…" else lastDecoded
+                ))
+            }
+        }
+    }
+
+    /** Number of hysteresis-qualified bright/dark transitions along one profile. */
+    private fun transitionCount(p: FloatArray): Int {
+        if (p.size < 16) return 0
+        // Raw rows oscillate with sensor noise; count transitions on 32-bin means instead.
+        val bins = 32
+        val smooth = FloatArray(bins)
+        for (i in 0 until bins) {
+            val a = i * p.size / bins
+            val b = maxOf(a + 1, (i + 1) * p.size / bins)
+            var sum = 0f
+            for (j in a until b) sum += p[j]
+            smooth[i] = sum / (b - a)
+        }
+        val lo = smooth.minOrNull() ?: return 0
+        val hi = smooth.maxOrNull() ?: return 0
+        val range = hi - lo
+        if (range < 25f) return 0
+        val high = lo + 0.65f * range
+        val low = lo + 0.35f * range
+        var state = -1
+        var count = 0
+        for (v in smooth) {
+            if (state <= 0 && v >= high) { state = 1; count++ }
+            else if (state >= 0 && v <= low) { state = 0; count++ }
+        }
+        return count
+    }
+
+    /** Center of a single dominant bright band, else null (preamble/START have more). */
+    private fun detectOneHotCenter(p: FloatArray, length: Int): Int? {
+        if (length < 64) return null
+        val lo = p.minOrNull() ?: return null
+        val hi = p.maxOrNull() ?: return null
+        if (hi < 100f || hi - lo < 40f) return null
+        val threshold = lo + 0.65f * (hi - lo)
+        val runs = ArrayList<Pair<Int, Int>>()
+        var start = -1
+        for (i in 0..length) {
+            val bright = i < length && p[i] >= threshold
+            if (bright && start < 0) start = i
+            if (!bright && start >= 0) { runs.add(Pair(start, i - 1)); start = -1 }
+        }
+        val minW = maxOf(8, length / 40)
+        val maxW = length / 3
+        // Screen-edge slivers and blur tails create extra sub-threshold runs; only a single
+        // bar-sized bright run is a valid one-hot calibration observation.
+        val significant = runs.filter { it.second - it.first + 1 in minW..maxW }
+        if (significant.size != 1) return null
+        val run = significant[0]
+        return (run.first + run.second) / 2
+    }
+
+    /** Four evenly spaced centers from a completed one-hot sweep. */
+    private fun calibratedHotCenters(bars: Int): Pair<IntArray, Int>? {
+        if (hotCenters.size < bars) return null
+        val centers = hotCenters.takeLast(bars).sorted()
+        val gaps = IntArray(bars - 1) { centers[it + 1] - centers[it] }
+        val median = gaps.sorted()[gaps.size / 2]
+        if (median <= 0 || gaps.any { it < median * 0.6 || it > median * 1.6 }) return null
+        return Pair(centers.toIntArray(), maxOf(3, median / 4))
+    }
+
+    /** Number of bright bands in the max-luma profile; used to pick the bar axis. */
+    private fun brightRunCount(hist: ArrayDeque<FloatArray>, length: Int, bars: Int): Int {
+        if (hist.size < 6 || length < bars * 4) return 0
+        val max = FloatArray(length) { -Float.MAX_VALUE }
+        for (p in hist) {
+            val n = minOf(length, p.size)
+            for (i in 0 until n) if (p[i] > max[i]) max[i] = p[i]
+        }
+        val overallMax = max.maxOrNull() ?: return 0
+        if (overallMax < 100f) return 0
+        val threshold = overallMax * 0.65f
+        val minLen = maxOf(4, length / 100)
+        var count = 0
+        var start = -1
+        for (i in 0..length) {
+            val bright = i < length && max[i] >= threshold
+            if (bright && start < 0) start = i
+            if (!bright && start >= 0) {
+                if (i - start >= minLen) count++
+                start = -1
+            }
+        }
+        return count
+    }
+
+    /** Bright stripe centers from the current luma profile, constrained to the calibrated ROI. */
+    private fun detectSpatialBands(
+        prof: FloatArray, bars: Int, roiStart: Int, roiEnd: Int
+    ): Pair<IntArray, Int>? {
+        val length = prof.size
+        val lo = maxOf(0, roiStart)
+        val hi = minOf(length - 1, roiEnd)
+        if (hi - lo < bars * 8) return null
+        var overallMax = 0f
+        for (i in lo..hi) overallMax = maxOf(overallMax, prof[i])
+        if (overallMax < 100f) return null
+        val threshold = overallMax * 0.65f
+        val runs = ArrayList<Pair<Int, Int>>()
+        var start = -1
+        for (i in lo..hi) {
+            if (prof[i] >= threshold) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                runs.add(Pair(start, i - 1)); start = -1
+            }
+        }
+        if (start >= 0) runs.add(Pair(start, hi))
+        val minLen = maxOf(6, (hi - lo + 1) / 60)
+        val bright = runs.filter { it.second - it.first + 1 >= minLen }
+        if (bright.size < bars) return null
+
+        // Only accept a regular sequence of bands; anything else is a screen edge or noise and
+        // the caller falls back to evenly spaced samples inside the ROI.
+        val chosen = bright.take(bars)
+        val centers = IntArray(bars) { (chosen[it].first + chosen[it].second) / 2 }
+        val gaps = IntArray(bars - 1) { centers[it + 1] - centers[it] }
+        val median = gaps.sorted()[gaps.size / 2]
+        if (median <= 0 || gaps.any { it < median * 0.8 || it > median * 1.25 }) return null
+        val shortest = chosen.minOf { it.second - it.first + 1 }
+        val half = minOf(median / 3, maxOf(3, shortest / 3))
+        return Pair(centers, maxOf(6, half))
+    }
+
+    /** Longest contiguous band of rows whose luma alternates with the screen bars. */
+    private fun detectSpatialRoi(
+        hist: ArrayDeque<FloatArray>, height: Int
+    ): Pair<Int, Int>? {
+        if (hist.size < 6) return null
+        val min = FloatArray(height) { Float.MAX_VALUE }
+        val max = FloatArray(height) { -Float.MAX_VALUE }
+        for (p in hist) {
+            val n = minOf(height, p.size)
+            for (y in 0 until n) {
+                val v = p[y]
+                if (v < min[y]) min[y] = v
+                if (v > max[y]) max[y] = v
+            }
+        }
+        var maxRange = 0f
+        var overallMax = 0f
+        for (y in 0 until height) {
+            maxRange = maxOf(maxRange, max[y] - min[y])
+            overallMax = maxOf(overallMax, max[y])
+        }
+        if (maxRange < 30f || overallMax < 120f) return null
+
+        // The screen's white bands are much brighter than any background in the camera view.
+        // Using the peak level rather than only the luma range keeps the whole screen during
+        // all-white START frames, when row-to-row variation temporarily disappears.
+        val peakThreshold = overallMax * 0.65f
+        val minRange = maxOf(20f, maxRange * 0.15f)
+        var bestStart = -1
+        var bestEnd = -1
+        var curStart = -1
+        for (y in 0 until height) {
+            val candidate = max[y] >= peakThreshold && (max[y] - min[y] >= minRange || max[y] >= overallMax * 0.85f)
+            if (candidate) {
+                if (curStart < 0) curStart = y
+            } else if (curStart >= 0) {
+                if (y - curStart > bestEnd - bestStart) {
+                    bestStart = curStart; bestEnd = y - 1
+                }
+                curStart = -1
+            }
+        }
+        if (curStart >= 0 && height - curStart > bestEnd - bestStart) {
+            bestStart = curStart; bestEnd = height - 1
+        }
+        if (bestStart < 0 || bestEnd - bestStart < height / 12) return null
+        return Pair(maxOf(0, bestStart - 2), minOf(height - 1, bestEnd + 2))
     }
 
     private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
@@ -807,6 +1296,35 @@ class UflashRx(
     }
 
     /** Mean luma per sensor row over the brightest column band (LED ROI). */
+    /** Mean luma per sensor column over the brightest row band; used to detect rotated screens. */
+    private fun colProfile(buf: java.nio.ByteBuffer, rs: Int, ps: Int, w: Int, h: Int): FloatArray {
+        val rowSum = LongArray(h)
+        var y = 0
+        while (y < h) {
+            val base = y * rs
+            var x = 0
+            while (x < w) { rowSum[y] += (buf.get(base + x * ps).toInt() and 0xFF).toLong(); x += 4 }
+            y++
+        }
+        // A wide averaging window smears slanted screen bars together. Screen mode samples a
+        // narrow strip so the individual stripes stay distinct in the column profile.
+        val win = if (modulation.startsWith("Screen")) 16 else maxOf(16, h / 8)
+        var cur = 0L
+        for (j in 0 until win) cur += rowSum[j]
+        var best = cur; var bestY = 0
+        for (j in 1..(h - win)) {
+            cur += rowSum[j + win - 1] - rowSum[j - 1]
+            if (cur > best) { best = cur; bestY = j }
+        }
+        val out = FloatArray(w)
+        for (x in 0 until w) {
+            var s = 0L
+            for (j in bestY until bestY + win) s += buf.get(j * rs + x * ps).toInt() and 0xFF
+            out[x] = s.toFloat() / win
+        }
+        return out
+    }
+
     private fun rowProfile(buf: java.nio.ByteBuffer, rs: Int, ps: Int, w: Int, h: Int): FloatArray {
         val colSum = LongArray(w)
         var r = 0
@@ -815,7 +1333,7 @@ class UflashRx(
             for (x in 0 until w) colSum[x] += (buf.get(base + x * ps).toInt() and 0xFF).toLong()
             r += 4
         }
-        val win = maxOf(16, w / 8)
+        val win = if (modulation.startsWith("Screen")) 16 else maxOf(16, w / 8)
         var cur = 0L
         for (x in 0 until win) cur += colSum[x]
         var best = cur; var bestX = 0
