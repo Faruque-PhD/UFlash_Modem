@@ -84,6 +84,8 @@ class UflashRx(
     @Volatile private var lastDecoded = ""
 
     private var bitPeriodNs = 0L
+    private var subPeriodNs = 0L
+    private var modulation = "OOK"
     private var puncturing = ConvCodec.RATE_HALF
     private var onDecoded: ((List<Int>) -> Unit)? = null
     private var epochNs = -1L
@@ -118,12 +120,15 @@ class UflashRx(
     @SuppressLint("MissingPermission")
     fun start(
         cameraId: String, exposureUs: Long, iso: Int, fps: Int,
-        bitPeriodMs: Long, punct: IntArray, onDecodedFn: (List<Int>) -> Unit
+        bitPeriodMs: Long, punct: IntArray, modulationArg: String,
+        onDecodedFn: (List<Int>) -> Unit
     ) {
         stop()
         puncturing = punct
+        modulation = modulationArg
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
+        subPeriodNs = maxOf(1L, bitPeriodMs / 2) * 1_000_000L
         epochNs = -1L
         softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
         lockedT = -1L; lockedScore = 0
@@ -174,7 +179,7 @@ class UflashRx(
         // spreading its spot over many sensor rows so each bit window sees it.
         val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val focusV = if (minFocus > 0f) minFocus else 0f
-        log("RX camera $cameraId ${size.width}x${size.height} fps=$fps exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms focus=${focusV}d")
+        log("RX camera $cameraId ${size.width}x${size.height} fps=$fps exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation focus=${focusV}d")
 
         val ht = HandlerThread("uflashrx").also { it.start() }
         thread = ht
@@ -426,7 +431,10 @@ class UflashRx(
     }
 
     /** Frame observation inside [start, end), or an erasure when no camera frame covers it. */
-    private fun softForSlot(samples: List<RowSample>, start: Long, end: Long, thr: Double, sw: Double): Int {
+    private fun softForSlot(
+        samples: List<RowSample>, start: Long, end: Long, thr: Double, sw: Double,
+        periodNs: Long = bitPeriodNs
+    ): Int {
         if (samples.isEmpty() || end <= start) return 0
         var lo = 0
         var hi = samples.size
@@ -439,7 +447,7 @@ class UflashRx(
         // A 33 ms camera strip drifts across 30 ms slots. When it lands within a few ms of a
         // boundary, timestamp jitter can assign it to the neighbouring (possibly opposite) bit.
         // Attenuate rather than hard-decide those samples; RLL/Viterbi handle soft erasures well.
-        val edge = minOf(bitPeriodNs / 10, 3_000_000L)
+        val edge = minOf(periodNs / 10, 3_000_000L)
         val dist = minOf(samples[lo].t - start, end - samples[lo].t)
         return if (dist < edge) (v * dist.toDouble() / edge).toInt() else v
     }
@@ -454,6 +462,11 @@ class UflashRx(
         bp: Long, frameTs: Long, cameraHandler: Handler
     ) {
         if (sw <= 0.0 || samples.size < 100) return
+
+        if (modulation == "4-PPM") {
+            tryDecodePpm(samples, thr, sw, bp, subPeriodNs, frameTs, cameraHandler)
+            return
+        }
 
         val markerBits = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS
         val needNs = markerBits.toLong() * bp
@@ -598,6 +611,183 @@ class UflashRx(
                     if (it > 0) "1" else if (it < 0) "0" else "?"
                 })
             }
+        }
+    }
+
+    /**
+     * 4-PPM receiver. TX groups two frame bits into one of four sub-slots, so frame bits are
+     * recovered by soft-comparing the four sub-slot observations of each symbol. The OOK path
+     * above is untouched.
+     */
+    private fun tryDecodePpm(
+        samples: List<RowSample>, thr: Double, sw: Double,
+        bp: Long, subNs: Long, frameTs: Long, cameraHandler: Handler
+    ) {
+        if (sw <= 0.0 || samples.size < 100 || subNs <= 0L) return
+
+        val symNs = subNs * 4L
+        val preambleSymbols = UflashFrame.PREAMBLE_BITS / 2
+        val startSymbols = UflashFrame.START_BITS / 2
+        val markerSymbols = preambleSymbols + startSymbols
+        val needNs = markerSymbols.toLong() * symNs
+        val lastT = samples.last().t
+        val firstT = samples.first().t
+
+        // Preamble bits are 1,0,1,0... so every preamble pair is 10 -> sub-slot 2.
+        // START is eight 1s -> pairs 11 -> sub-slot 3.
+        fun expectedSub(k: Int): Int = if (k < preambleSymbols) 2 else 3
+
+        fun scoreAt(t0: Long): Int {
+            var lo = 0
+            var hi = samples.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (samples[mid].t < t0) lo = mid + 1 else hi = mid
+            }
+            var i = lo
+            val stop = t0 + needNs
+            var score = 0
+            while (i < samples.size && samples[i].t < stop) {
+                val rel = samples[i].t - t0
+                val k = (rel / symNs).toInt()
+                val s = ((rel % symNs) / subNs).toInt()
+                val v = softFromLuma(samples[i].luma, thr, sw)
+                // A dark frame is not evidence for any sub-slot: with one-hot PPM, darkness
+                // at three sub-slots would otherwise produce a strong false lock before TX.
+                if (v > 0) score += if (s == expectedSub(k)) v else -v
+                i++
+            }
+            return score
+        }
+
+        if (lockedT < 0L) {
+            if (lastT - firstT < needNs + symNs) return
+            val coarse = maxOf(500_000L, subNs / 2)
+            val fine = maxOf(10_000L, subNs / 64)
+            var bestT = firstT
+            var bestScore = Int.MIN_VALUE
+            var t = firstT
+            while (t + needNs <= lastT) {
+                val sc = scoreAt(t)
+                if (sc > bestScore) { bestScore = sc; bestT = t }
+                t += coarse
+            }
+            val refineStart = maxOf(firstT, bestT - coarse)
+            val refineEnd = minOf(lastT - needNs, bestT + coarse)
+            t = refineStart
+            while (t <= refineEnd) {
+                val sc = scoreAt(t)
+                if (sc > bestScore) { bestScore = sc; bestT = t }
+                t += fine
+            }
+            if (bestScore < 600) return
+            lockedT = bestT
+            lockedScore = bestScore
+            Log.d("UF_RX", "PPM preamble lock t=$bestT score=$bestScore")
+        }
+
+        val t0 = lockedT
+        if (t0 < firstT || t0 > lastT) {
+            lockedT = -1L
+            lockedScore = 0
+            return
+        }
+        if (lastT < t0 + needNs) return
+
+        val convLen = ConvCodec(puncturing).encodedLength(EXPECTED_PAYLOAD_BITS)
+        val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
+        val lineLen = ((bodyLen + 3) / 4) * 5
+        val knownStart = UflashFrame.PREAMBLE_BITS
+        val knownStop = knownStart + UflashFrame.START_BITS + lineLen
+        val frameBits = knownStop + UflashFrame.STOP_BITS
+
+        fun softAt(base: Long): Pair<List<Int>, Int> {
+            val maxSymbols = minOf(frameBits / 2 + 8, ((lastT - base) / symNs).toInt() + 1)
+            if (maxSymbols * 2 < frameBits) return Pair(emptyList(), 0)
+            val sub = ArrayList<Int>(maxSymbols * 4)
+            for (j in 0 until maxSymbols * 4) {
+                sub.add(softForSlot(
+                    samples,
+                    base + j.toLong() * subNs,
+                    base + (j + 1L) * subNs,
+                    thr, sw, subNs
+                ))
+            }
+            val out = ArrayList<Int>(frameBits)
+            var erasures = 0
+            var s = 0
+            while (s < maxSymbols && out.size < frameBits) {
+                val a = sub[s * 4]
+                val b = sub[s * 4 + 1]
+                val c = sub[s * 4 + 2]
+                val d = sub[s * 4 + 3]
+                val sum = a + b + c + d
+                // Higher is better: candidate sub-slot ON, the other three OFF.
+                val score = intArrayOf(4 * a - sum, 4 * b - sum, 4 * c - sum, 4 * d - sum)
+                // TX maps (first bit, second bit) to 2*first + second; emit MSB first.
+                for (bitPos in 1 downTo 0) {
+                    var best1 = Int.MIN_VALUE
+                    var best0 = Int.MIN_VALUE
+                    for (sym in 0..3) {
+                        if (((sym shr bitPos) and 1) == 1) best1 = maxOf(best1, score[sym])
+                        else best0 = maxOf(best0, score[sym])
+                    }
+                    val v = maxOf(-127, minOf(127, best1 - best0))
+                    if (v == 0) erasures++
+                    out.add(v)
+                }
+                s++
+            }
+            return Pair(out, erasures)
+        }
+
+        val (soft, erasures) = softAt(t0)
+        Log.d("UF_RX", "PPM tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
+            "bit=${bp / 1_000_000}ms lockAt=${(t0 - firstT) / 1_000_000}ms " +
+            "symbols=${soft.size / 2} erasures=$erasures")
+
+        var parsed = if (soft.size >= frameBits)
+            UflashLink.parseFrameSoft(soft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+        else null
+
+        if (parsed == null && soft.size >= frameBits) {
+            val step = maxOf(50_000L, subNs / 64)
+            for (mag in 1..128) {
+                var done = false
+                for (sign in if (mag % 2 == 0) intArrayOf(1, -1) else intArrayOf(-1, 1)) {
+                    val alt = t0 + sign * mag * step
+                    if (alt < firstT || alt > lastT || lastT < alt + needNs) continue
+                    val (altSoft, altEr) = softAt(alt)
+                    if (altSoft.size < frameBits) continue
+                    val altParsed = UflashLink.parseFrameSoft(
+                        altSoft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+                    if (altParsed != null) {
+                        parsed = altParsed
+                        Log.d("UF_RX", "PPM phase refined by ${sign * mag * step / 1000}us erasures=$altEr")
+                        done = true
+                        break
+                    }
+                }
+                if (done) break
+            }
+        }
+
+        if (parsed != null) {
+            val payload = parsed.first
+            decodedCount++
+            lastDecoded = payload.joinToString("")
+            onDecoded?.invoke(payload)
+            val score = lockedScore
+            cameraHandler.post {
+                rowSamples.clear()
+                softBuf.clear()
+                epochNs = frameTs
+                lockedT = -1L
+                lockedScore = 0
+            }
+            log("RX decoded frame #$decodedCount (${payload.size} bits, PPM, lock=$score)")
+        } else {
+            Log.d("UF_RX", "PPM parse fail: ${UflashLink.lastFailure}")
         }
     }
 

@@ -181,7 +181,7 @@ class MainActivity : Activity() {
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc
+            bitPeriod, punc, spMod.selectedItem.toString()
         ) { bits ->
             runOnUiThread {
                 val ber = if (lastSent.size == bits.size && lastSent.isNotEmpty())
