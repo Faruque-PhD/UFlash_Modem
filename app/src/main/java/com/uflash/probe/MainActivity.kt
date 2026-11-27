@@ -139,22 +139,21 @@ class MainActivity : Activity() {
                 val bs = etPayload.text.toString().toByteArray(Charsets.UTF_8)
                 val out = ArrayList<Int>()
                 for (b in bs) for (i in 7 downTo 0) out.add((b.toInt() shr i) and 1)
-                val target = 980
-                while (out.size < target) out.add(0)
-                out.take(target)
+                // Variable-length experiment: send only the real bits, no 980-bit padding.
+                out
             }
             else -> {
                 val s = etPayload.text.toString().replace(" ", "")
                 val out = ArrayList<Int>()
                 for (c in s) when (c) {
                     '0', '1' -> out.add(c - '0')
-                    in '0'..'9' -> for (i in 3 downTo 0) out.add((c - '0' shr i) and 1)
+                    in '0'..'9' -> for (i in 3 downTo 0) out.add(((c - '0') shr i) and 1)
                     in 'a'..'f', in 'A'..'F' -> {
                         val v = c.digitToInt(16)
                         for (i in 3 downTo 0) out.add((v shr i) and 1)
                     }
                 }
-                if (out.isEmpty()) Prbs.bits(980) else out.take(980)
+                if (out.isEmpty()) Prbs.bits(980) else out
             }
         }
     }

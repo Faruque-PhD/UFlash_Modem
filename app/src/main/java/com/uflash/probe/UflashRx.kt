@@ -47,9 +47,6 @@ class UflashRx(
     private val log: (String) -> Unit
 ) {
     companion object {
-        /** This link always transports a 980-bit encoded embedding. */
-        const val EXPECTED_PAYLOAD_BITS = 980
-
         /**
          * Camera2 high-speed sessions crash this Samsung HAL, and the legacy Camera1 preview
          * range stops at 30 fps. Stay on the working 30 fps YUV path.
@@ -94,7 +91,6 @@ class UflashRx(
     private val rowSamples = ArrayList<RowSample>()
     @Volatile private var lockedT = -1L
     @Volatile private var lockedScore = 0
-    private var debugFrameLogged = false
     private var stripRow = -1.0
     @Volatile private var decodeBusy = false
     private val lumaWindow = ArrayDeque<Int>()
@@ -132,7 +128,7 @@ class UflashRx(
         epochNs = -1L
         softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
         lockedT = -1L; lockedScore = 0
-        debugFrameLogged = false
+        decodedCount = 0
         stripRow = -1.0
         lastDecodeTryMs = 0L
         motionReject = 0
@@ -550,16 +546,12 @@ class UflashRx(
         Log.d("UF_RX", "tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "lockAt=${(t0 - firstT) / 1_000_000}ms maxBits=$maxBits erasures=$erasures")
 
-        // The locked preamble fixes the frame layout, so framing markers do not need to be
-        // detected (short slots have ~10% erasures at 30 fps and break marker runs).
-        val convLen = ConvCodec(puncturing).encodedLength(EXPECTED_PAYLOAD_BITS)
-        val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
-        val lineLen = ((bodyLen + 3) / 4) * 5
-        val knownStart = UflashFrame.PREAMBLE_BITS
-        val knownStop = knownStart + UflashFrame.START_BITS + lineLen
-
+        // Variable-length experiment: read LEN from the frame instead of assuming 980 bits.
+        // START comes from the preamble lock: the first START bit is often edge-attenuated
+        // below the marker threshold, so searching for an 8-high run picks bit 17 and shifts
+        // the whole frame. STOP is searched normally (no erasures at 35 ms).
         var parsed = UflashLink.parseFrameSoft(
-            soft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+            soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
         // The LED strip is only ~1.7 ms of readout per 33 ms frame. With a 35 ms bit period the
         // strip drifts across a slot, and a sub-millisecond error in the row timestamp model can
         // push a few edge samples into the wrong slot. Refine the preamble phase against CRC.
@@ -577,7 +569,7 @@ class UflashRx(
                     val altSoft = ArrayList<Int>(altMax)
                     for (k in 0 until altMax) altSoft.add(slotValue(alt, k))
                     val altParsed = UflashLink.parseFrameSoft(
-                        altSoft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+                        altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
                     if (altParsed != null) {
                         parsed = altParsed
                         softBuf = altSoft
@@ -605,12 +597,6 @@ class UflashRx(
             log("RX decoded frame #$decodedCount (${payload.size} bits, lock=$score)")
         } else {
             Log.d("UF_RX", "parse fail: ${UflashLink.lastFailure}")
-            if (!debugFrameLogged && maxBits >= 1477) {
-                debugFrameLogged = true
-                Log.d("UF_RX", "hardBits=" + soft.take(1477).joinToString("") {
-                    if (it > 0) "1" else if (it < 0) "0" else "?"
-                })
-            }
         }
     }
 
@@ -695,16 +681,12 @@ class UflashRx(
         }
         if (lastT < t0 + needNs) return
 
-        val convLen = ConvCodec(puncturing).encodedLength(EXPECTED_PAYLOAD_BITS)
-        val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
-        val lineLen = ((bodyLen + 3) / 4) * 5
-        val knownStart = UflashFrame.PREAMBLE_BITS
-        val knownStop = knownStart + UflashFrame.START_BITS + lineLen
-        val frameBits = knownStop + UflashFrame.STOP_BITS
-
+        // Variable-length experiment: collect all available symbols and let the parser find
+        // STOP from the soft stream, instead of assuming a 980-bit frame (which delays any
+        // decode attempt until ~104 s of samples have arrived).
         fun softAt(base: Long): Pair<List<Int>, Int> {
-            val maxSymbols = minOf(frameBits / 2 + 8, ((lastT - base) / symNs).toInt() + 1)
-            if (maxSymbols * 2 < frameBits) return Pair(emptyList(), 0)
+            val maxSymbols = minOf(1300, ((lastT - base) / symNs).toInt() + 1)
+            if (maxSymbols < 12) return Pair(emptyList(), 0)
             val sub = ArrayList<Int>(maxSymbols * 4)
             for (j in 0 until maxSymbols * 4) {
                 sub.add(softForSlot(
@@ -714,10 +696,10 @@ class UflashRx(
                     thr, sw, subNs
                 ))
             }
-            val out = ArrayList<Int>(frameBits)
+            val out = ArrayList<Int>(maxSymbols * 2)
             var erasures = 0
             var s = 0
-            while (s < maxSymbols && out.size < frameBits) {
+            while (s < maxSymbols) {
                 val a = sub[s * 4]
                 val b = sub[s * 4 + 1]
                 val c = sub[s * 4 + 2]
@@ -747,11 +729,11 @@ class UflashRx(
             "bit=${bp / 1_000_000}ms lockAt=${(t0 - firstT) / 1_000_000}ms " +
             "symbols=${soft.size / 2} erasures=$erasures")
 
-        var parsed = if (soft.size >= frameBits)
-            UflashLink.parseFrameSoft(soft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+        var parsed = if (soft.size >= 40)
+            UflashLink.parseFrameSoft(soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
         else null
 
-        if (parsed == null && soft.size >= frameBits) {
+        if (parsed == null && soft.size >= 40) {
             val step = maxOf(50_000L, subNs / 64)
             for (mag in 1..128) {
                 var done = false
@@ -759,9 +741,9 @@ class UflashRx(
                     val alt = t0 + sign * mag * step
                     if (alt < firstT || alt > lastT || lastT < alt + needNs) continue
                     val (altSoft, altEr) = softAt(alt)
-                    if (altSoft.size < frameBits) continue
+                    if (altSoft.size < 40) continue
                     val altParsed = UflashLink.parseFrameSoft(
-                        altSoft, puncturing, EXPECTED_PAYLOAD_BITS, knownStart, knownStop)
+                        altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
                     if (altParsed != null) {
                         parsed = altParsed
                         Log.d("UF_RX", "PPM phase refined by ${sign * mag * step / 1000}us erasures=$altEr")
