@@ -128,7 +128,7 @@ class UflashRx(
         modulation = modulationArg
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
-        subPeriodNs = maxOf(1L, bitPeriodMs / 2) * 1_000_000L
+        subPeriodNs = maxOf(1L, bitPeriodMs) * 1_000_000L
         epochNs = -1L
         softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
         lockedT = -1L; lockedScore = 0
@@ -616,8 +616,9 @@ class UflashRx(
 
     /**
      * 4-PPM receiver. TX groups two frame bits into one of four sub-slots, so frame bits are
-     * recovered by soft-comparing the four sub-slot observations of each symbol. The OOK path
-     * above is untouched.
+     * recovered by soft-comparing the four sub-slot observations of each symbol. In this
+     * experiment each sub-slot is one full bit period so a 30 fps camera observes every slot.
+     * The OOK path above is untouched.
      */
     private fun tryDecodePpm(
         samples: List<RowSample>, thr: Double, sw: Double,

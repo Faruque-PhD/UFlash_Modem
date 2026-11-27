@@ -34,12 +34,13 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
 
         // Build the ON/OFF slot stream the torch will actually follow.
-        // OOK: one slot per bit. 4-PPM: two bits -> one of four slots, slot time = bitPeriod/2,
-        // so both modulations deliver the same bit rate but PPM needs 2x the toggle rate.
+        // OOK: one slot per bit. 4-PPM experiment: two bits -> one of four sub-slots, each
+        // sub-slot is one full bit period so a 30 fps camera sees every sub-slot. This halves
+        // the PPM bit rate but removes the erasures that broke 17 ms PPM sub-slots.
         val slotMs: Long
         val slots: List<Int>
         if (modulation == "4-PPM") {
-            slotMs = maxOf(1L, bitPeriodMs / 2)
+            slotMs = maxOf(1L, bitPeriodMs)
             val out = ArrayList<Int>(bits.size * 2)
             var i = 0
             while (i < bits.size) {
