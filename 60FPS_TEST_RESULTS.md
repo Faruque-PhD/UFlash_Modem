@@ -1,12 +1,118 @@
-# 60FPS_tests — high-fps RX path validation
+# 60FPS_tests — high-fps and rolling-shutter RX validation
 
 Branch: `60FPS_tests` (from `main @ 2dc672e`, merged `variable-payload-test @ ef0173d`).
 
 Devices: TX `RZCX21Y63KX` (KX), RX `RZCX21Y5SBH` (BH), both SM-A346E.
-Payload: 768-bit PRBS, CRC16 + 4B5B RLL + convolutional FEC `7/8 (fast)`.
-Frame size: `768 -> 880 conv -> 912 body -> 1140 RLL -> 1172 on-air bits`.
+Payload: 768-bit PRBS, CRC16 + 4B5B RLL + convolutional FEC (`7/8 (fast)` for the earlier baseline, `1/2 (robust)` for the rolling-shutter tests).
+Frame size (earlier 7/8 OOK baseline): `768 -> 880 conv -> 912 body -> 1140 RLL -> 1172 on-air bits`.
 
-## Conclusion
+## Rolling-shutter RS-OOK (paper-style physical layer)
+
+### Result
+
+**No CRC-valid 768-bit frame was decoded on hardware.** The rolling-shutter physical layer is
+implemented and the optical bits are present in the camera data, but neither the 180 bps-class
+preset nor the slower fallback closed the link. This is a hardware test failure, not a passing
+result: **do not claim 180 bps-class transmission on these A34 devices.**
+
+| Configuration | Slot rate | FEC | On-air bits | Payload rate | Hardware outcome |
+|---|---:|---|---:|---:|---|
+| Target preset | 2 ms | 1/2 | 1997 | ~192 payload bps | No decode; ~37% erasures; CRC mismatch |
+| Fallback test | 6 ms | 1/2 | 1997 | ~64 payload bps | No decode; ~29% erasures; CRC mismatch |
+| Earlier tuning runs | 2 / 6 ms | 7/8 | 1172 / 1997 | ~192 / ~64 bps | No decode |
+| Row direction reversed | 6 ms | 1/2 | 1997 | ~64 bps | No decode; reverted to `RS_ROWS_REVERSED=false` |
+
+The 768-bit payload, CRC16, 4B5B RLL and convolutional FEC were kept unchanged. The rolling mode
+adds an RS-only block interleaver so the camera's readout dead time is spread across the codeword.
+
+### What was implemented
+
+- `UflashRx.kt`: new `MOD_ROLLING = "RS-OOK"`. RX stays on Camera2 YUV at 30 fps so the real
+  `android.sensor.rollingShutterSkew` timestamp and frame timestamps are available. Rows are
+  mapped to LED slots with `rowNs = skew / height` and binned into one observation per slot.
+- `UflashTx.kt`: the existing absolute-time flashlight driver emits one OOK slot per frame bit;
+  RS-OOK uses the slot period configured in the UI (2 ms target, 6 ms fallback).
+- `UflashRx.kt`: preamble acquisition correlates against the known alternating preamble plus the
+  8 HIGH START bits, keeps the strongest marker candidates, and lets CRC choose among them.
+- RS soft decisions use the fraction of "warm" rows in each slot (rows brighter than 15% of frame
+  swing), with a 10–25% dead zone mapped to erasures. This was substantially cleaner than peak
+  luma, which was dominated by partial stripe edges.
+- `UflashCodec.kt`: `RsInterleaver` spreads contiguous camera blackout bursts before 4B5B/RLL;
+  legacy OOK/4-PPM pass `interleaved=false`, so their frame format and behaviour are unchanged.
+- `MainActivity.kt`: RS-OOK modulation option, target preset, expected-payload-length plumbing,
+  and payload-bps TX logging. Defaults are the 6 ms/1/2 fallback; the target button restores
+  2 ms/1/2. UI text explicitly says the 180 bps target has no verified hardware decode.
+- All temporary genie-aided diagnostics and the forced phase override were removed from the final
+  build. They were used only while debugging and are not part of the receiver.
+
+### Camera/hardware evidence
+
+The RX reports the same rolling-shutter geometry on every frame:
+
+```text
+RS frame n=30 skew=20.573716ms rowNs=28574.605555555554ns slots=11
+```
+
+The sensor reads out for ~20.6 ms of each ~33.3 ms frame. At 2 ms/slot this leaves about 6
+consecutive slots with no observation at each frame boundary; at 6 ms/slot still ~29% of slots are
+erasures after the soft-decision dead zone. Capability report confirms all useful YUV sizes cap at
+~30 fps; Camera2 constrained high-speed sizes (`640x480`, `1280x720`, `[30,240]`, `[240,240]`)
+crash this Samsung HAL, and the Camera1 NV21 path delivered only ~25–32 fps. There is no usable
+API path to more frames per second on these devices, so the paper's rate has to come from sampling
+many slots inside one rolling-shutter frame — which this sensor's readout duty cycle prevents.
+
+### Final production-build tests
+
+2 ms / 1/2 FEC target (RX start first, then TX preset + send):
+
+```text
+TX: 768 payload bits -> 1997 on-air bits, ~3.994s @ 500 slots/s, 192 payload bps, FEC=1/2 (robust), mod=RS-OOK
+TX: 1997 slots @ 2ms/slot, est 3994ms (RS-OOK)
+TX done in 3993ms
+
+preamble lock t=2245500000 score=708
+tryDecode span=13818ms lockAt=2244ms maxBits=2500 erasures=913
+parse fail: body/LEN/CRC rejected (start=16 stopRun=1989) z=3 badRll=0 body=1572 len=6406 info=768 convLen=1540 crc=aafa/b000
+```
+
+6 ms / 1/2 FEC fallback (defaults, no preset tap):
+
+```text
+TX: 768 payload bits -> 1997 on-air bits, ~11.982s @ 166 slots/s, 64 payload bps, FEC=1/2 (robust), mod=RS-OOK
+TX: 1997 slots @ 6ms/slot, est 11982ms (RS-OOK)
+TX done in 11979ms
+
+preamble lock t=2212500000 score=950
+tryDecode span=25116ms lockAt=2209ms maxBits=2500 erasures=718
+parse fail: body/LEN/CRC rejected (start=16 stopRun=1989)
+```
+
+Neither run emitted `RX decoded frame`, `phase refined`, or `phase selected from marker peak`.
+The `stopRun=1989` plus 24 preamble/START bits confirms the receiver found the full 1997-slot
+frame boundary; the failure is in the coded body, not a truncated capture.
+
+### Why it fails (diagnosis, not production behaviour)
+
+A temporary genie-aided search used the known default PRBS payload only to check whether the
+optical signal existed at the correct phase. It found a stable phase ~1.8 s after the first RX frame
+with ~0.69 sign agreement on observed slots at 1/2 FEC, but still failed CRC. Peak luma and warm-row
+statistics showed ON/OFF separation (~60% warm rows for ON vs ~0% for OFF) but partial-stripe edges
+created ambiguous slots; widening the dead zone raised sign agreement to ~85% while erasing ~36% of
+the stream. Rate-1/2 FEC could not absorb that combination. This diagnostic was removed before the
+final tests above.
+
+### Honest status
+
+- Implemented: complete paper-style rolling-shutter OOK TX/RX, real sensor timestamps, interleaver,
+  acquisition, soft decisions, and unchanged 768-bit CRC/RLL/FEC framing.
+- Verified: APK builds, installs, acquires the preamble, observes the full frame, and produces the
+  correct frame length.
+- **Not verified:** decoding. No 768-bit payload has passed CRC on hardware in RS-OOK mode.
+- To close this link would need a sensor with shorter rolling skew (or real >30 fps delivery), a
+  stronger/lower-rate code, or a shorter payload — none of which were used here because the task
+  required keeping the existing 768-bit CRC/RLL/FEC format.
+
+## Earlier high-fps path conclusion
 
 | Path | Modulation | Timing | Result |
 |---|---|---|---|

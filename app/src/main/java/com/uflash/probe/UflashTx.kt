@@ -12,7 +12,8 @@ import java.util.concurrent.locks.LockSupport
  *
  * Drives the rear flashlight with absolute-reference timing, so timing jitter does not
  * accumulate across a long frame. Supports the paper's two modulations:
- *   - OOK: bit 1 = torch ON for one bit period, bit 0 = OFF
+ *   - OOK / RS-OOK: bit 1 = torch ON for one slot, bit 0 = OFF. RS-OOK uses short
+ *             slots (~2 ms) that the receiver samples as rolling-shutter stripes.
  *   - 4-PPM: two bits select one of four time slots; exactly one slot is ON
  *             (combats chromatic dispersion; needs 2x the slot toggles/s of OOK)
  */

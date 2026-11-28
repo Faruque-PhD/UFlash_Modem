@@ -47,11 +47,21 @@ class UflashRx(
     private val log: (String) -> Unit
 ) {
     companion object {
+        /** Paper-style rolling-shutter OOK: one LED ON/OFF slot per 1/bitPeriod second. */
+        const val MOD_ROLLING = "RS-OOK"
+
+        /** This A34 sensor exposes image rows in the reverse of readout order. */
+        const val RS_ROWS_REVERSED = false
+
         /**
          * 60FPS_tests: Camera2 constrained high-speed sessions crash this Samsung HAL, and the
          * legacy Camera1 GL/SurfaceTexture path returned blank frames. Use Camera1 NV21 preview
          * callbacks instead: they deliver real pixel buffers, which we timestamp at callback
          * time and analyse on the RX handler thread.
+         *
+         * Rolling-shutter mode deliberately stays on Camera2 YUV so that real sensor timestamps
+         * and SENSOR_ROLLING_SHUTTER_SKEW metadata are available; row-to-time mapping is the
+         * whole physical layer in that mode.
          */
         const val USE_CAMERA1_HIGH_SPEED = true
 
@@ -84,11 +94,16 @@ class UflashRx(
     private var bitPeriodNs = 0L
     private var subPeriodNs = 0L
     private var modulation = "OOK"
+    private var rollingShutter = false
+    private var skewLogged = false
+    private var expectedBits = -1
     private var puncturing = ConvCodec.RATE_HALF
     private var onDecoded: ((List<Int>) -> Unit)? = null
     private var epochNs = -1L
     private var softBuf = ArrayList<Int>()
-    private data class RowSample(val t: Long, val luma: Int)
+    private data class RowSample(
+        val t: Long, var luma: Int, var warm: Int = 0, var rows: Int = 1
+    )
     private val rowSamples = ArrayList<RowSample>()
     @Volatile private var lockedT = -1L
     @Volatile private var lockedScore = 0
@@ -100,6 +115,7 @@ class UflashRx(
 
     @Volatile private var highSpeedActive = false
     private var hsFrames = 0
+    private var rollingFrames = 0
     private var previewW = 0
     private var previewH = 0
     private val hsTimestamps = ArrayDeque<Long>()
@@ -124,11 +140,14 @@ class UflashRx(
     fun start(
         cameraId: String, exposureUs: Long, iso: Int, fps: Int,
         bitPeriodMs: Long, punct: IntArray, modulationArg: String,
+        expectedPayloadBits: Int = -1,
         onDecodedFn: (List<Int>) -> Unit
     ) {
         stop()
         puncturing = punct
         modulation = modulationArg
+        rollingShutter = modulationArg == MOD_ROLLING
+        expectedBits = if (rollingShutter) expectedPayloadBits else -1
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
         subPeriodNs = maxOf(1L, bitPeriodMs) * 1_000_000L
@@ -138,17 +157,22 @@ class UflashRx(
         decodedCount = 0
         stripRow = -1.0
         lastDecodeTryMs = 0L
+        skewLogged = false
         motionReject = 0
         hsFrames = 0
+        rollingFrames = 0
         hsTimestamps.clear()
 
         val c = cm.getCameraCharacteristics(cameraId)
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        highSpeedActive = USE_CAMERA1_HIGH_SPEED && fps >= HIGH_SPEED_MIN_FPS
+        // Rolling-shutter mode needs Camera2 metadata (real timestamps + skew) and a 30 fps
+        // YUV stream; Camera1 cannot report the row readout span, so never take the HS path.
+        highSpeedActive = !rollingShutter && USE_CAMERA1_HIGH_SPEED && fps >= HIGH_SPEED_MIN_FPS
         fpsNs = (1e9 / fps).toLong()
         // Camera1 preview callbacks do not expose SENSOR_ROLLING_SHUTTER_SKEW. This A34 rear
         // camera measured ~20.6 ms in the Camera2 baseline; using the full 33 ms frame period
         // pushed edge samples into neighbouring slots and broke CRC at 35-50 ms.
+        // In RS mode the first few frames use fpsNs as a fallback until metadata arrives.
         skewNs = if (highSpeedActive) 20_600_000L else 0L
 
         val size: Size
@@ -162,8 +186,10 @@ class UflashRx(
                 val d = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, it)
                 d <= 0 || 1e9 / d >= fps - 0.5
             }
-            size = (if (ok.isNotEmpty()) ok else all)
-                .minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
+            val pool = if (ok.isNotEmpty()) ok else all
+            // 4K YUV reports a 20.6 ms skew too but only streams at ~15 fps on this HAL, so it
+            // worsens the duty cycle. 1280x720 is the largest size that actually runs at 30 fps.
+            size = pool.minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
         }
         val expRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -174,7 +200,8 @@ class UflashRx(
         val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val focusV = if (minFocus > 0f) minFocus else 0f
         val sizeLabel = if (highSpeedActive) "Camera1-preview" else "${size.width}x${size.height}"
-        log("RX camera $cameraId $sizeLabel fps=$fps mode=${if (highSpeedActive) "HS-NV21" else "YUV"} " +
+        val modeLabel = if (rollingShutter) "RS-YUV" else if (highSpeedActive) "HS-NV21" else "YUV"
+        log("RX camera $cameraId $sizeLabel fps=$fps mode=$modeLabel " +
             "exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation focus=${focusV}d")
 
         val ht = HandlerThread("uflashrx").also { it.start() }
@@ -201,6 +228,12 @@ class UflashRx(
                 override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
                     skewNs = res.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
                     actualExpNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                    if (rollingShutter && !skewLogged && skewNs > 0L) {
+                        skewLogged = true
+                        log("RX rolling shutter skew=${skewNs / 1_000_000.0}ms " +
+                            "row=${skewNs / 1e6 / size.height * 1e3}us " +
+                            "slots/frame=${skewNs.toDouble() / bitPeriodNs}")
+                    }
                 }
             }
 
@@ -393,8 +426,16 @@ class UflashRx(
         // sensor noise (~17), and adapting to it would amplify that noise into a saturated
         // HIGH decision. Keep the last good LED-derived threshold for dark frames instead.
         if (hi >= 60.0) {
-            threshold = lo + 0.55 * frameSwing + ambientOffset
-            swing = frameSwing
+            if (rollingShutter) {
+                // Peak luma is dominated by stripe edges. The fraction of rows in a slot that
+                // are warmer than 15% of the frame swing is a much cleaner ON/OFF measure;
+                // map it to 0..255 and use a 12% decision level.
+                threshold = 0.12 * 255.0 + ambientOffset
+                swing = 255.0
+            } else {
+                threshold = lo + 0.55 * frameSwing + ambientOffset
+                swing = frameSwing
+            }
         }
         contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
 
@@ -404,36 +445,43 @@ class UflashRx(
                 "fps=${"%.1f".format(fpsEst)} rows=$height")
         }
 
-        // The LED spot covers ~58 adjacent rows, read out over only ~1.7 ms of the 20.6 ms
-        // rolling-shutter skew. Those 58 rows are 58 measurements of the *same* instant, not
-        // 58 separate bit periods. Keep one observation per camera frame, timestamped at the
-        // centre of the bright strip. This also removes the old failure mode where a 35 ms slot
-        // contained dark rows from the next frame and a bright strip from the previous bit.
-        val rowNs = if (skewNs > 0) skewNs.toDouble() / height else fpsNs.toDouble() / height
-        if (epochNs < 0) epochNs = ts
-        val frameStart = ts - epochNs
-        val ledPresent = hi >= 60.0
-        var centerRow = if (stripRow > 0.0) stripRow else height * 0.86
-        var stripLuma = lo
-        if (ledPresent && frameSwing > 0.0) {
-            val cut = lo + 0.5 * frameSwing
-            var sum = 0.0
-            var rowSum = 0.0
-            var n = 0
-            var r = 0
-            while (r < height) {
-                if (prof[r] >= cut) { sum += prof[r]; rowSum += r; n++ }
-                r++
+        if (rollingShutter) {
+            // Paper-style physical layer: the rolling shutter is a row-addressable ADC. Bin the
+            // ROI luma profile into LED slots using the measured sensor readout skew. At 30 fps
+            // and ~20.6 ms skew a 2 ms slot yields ~10 samples/frame instead of one, which is
+            // what makes a 180 bps-class raw stream possible on this hardware.
+            addRollingSamples(prof, ts, height)
+        } else {
+            // The LED spot covers ~58 adjacent rows, read out over only ~1.7 ms of the 20.6 ms
+            // rolling-shutter skew. Those 58 rows are 58 measurements of the *same* instant, not
+            // 58 separate bit periods. Keep one observation per camera frame, timestamped at the
+            // centre of the bright strip. This also removes the old failure mode where a 35 ms slot
+            // contained dark rows from the next frame and a bright strip from the previous bit.
+            val rowNs = if (skewNs > 0) skewNs.toDouble() / height else fpsNs.toDouble() / height
+            if (epochNs < 0) epochNs = ts
+            val frameStart = ts - epochNs
+            val ledPresent = hi >= 60.0
+            var centerRow = if (stripRow > 0.0) stripRow else height * 0.86
+            var stripLuma = lo
+            if (ledPresent && frameSwing > 0.0) {
+                val cut = lo + 0.5 * frameSwing
+                var sum = 0.0
+                var rowSum = 0.0
+                var n = 0
+                var r = 0
+                while (r < height) {
+                    if (prof[r] >= cut) { sum += prof[r]; rowSum += r; n++ }
+                    r++
+                }
+                if (n > 0) {
+                    centerRow = rowSum / n
+                    stripLuma = sum / n
+                    stripRow = centerRow
+                }
             }
-            if (n > 0) {
-                centerRow = rowSum / n
-                stripLuma = sum / n
-                stripRow = centerRow
-            }
+            rowSamples.add(RowSample(frameStart + (centerRow * rowNs).toLong(), stripLuma.toInt()))
         }
-        rowSamples.add(RowSample(frameStart + (centerRow * rowNs).toLong(), stripLuma.toInt()))
-        // One sample per frame: 30 fps x ~70 s = ~2100 samples. Keep a generous cap for
-        // slower frames without risking the heap.
+        // Bound memory. RS mode emits ~10 samples/frame (~300/s), legacy mode ~30/s.
         if (rowSamples.size > 20_000) {
             rowSamples.subList(0, rowSamples.size - 15_000).clear()
         }
@@ -443,6 +491,8 @@ class UflashRx(
         val decodeNow = System.currentTimeMillis()
         if (!decodeBusy && decodeNow - lastDecodeTryMs >= 1000 &&
             swing > 0.0 && rowSamples.size >= 100) {
+            Log.d("UF_RX", "DECODE POST busy=$decodeBusy dt=${decodeNow - lastDecodeTryMs} " +
+                "swing=${swing.toInt()} samples=${rowSamples.size} handler=${decodeHandler != null}")
             lastDecodeTryMs = decodeNow
             decodeBusy = true
             val snapshot = ArrayList(rowSamples)
@@ -469,10 +519,92 @@ class UflashRx(
         }
     }
 
+    /**
+     * Convert one rolling-shutter frame into one soft observation per LED slot.
+     *
+     * Sensor row y was exposed at `frameStart + y * rowNs`, where rowNs comes from
+     * SENSOR_ROLLING_SHUTTER_SKEW (or fpsNs before metadata arrives). We map every row of the
+     * ROI profile into its LED slot and keep the brightest row in that slot: a bright LED blob
+     * occupies only a few tens of rows, so a mean over the whole slot would dilute it.
+     */
+    private fun addRollingSamples(prof: FloatArray, ts: Long, height: Int) {
+        val rowNs = if (skewNs > 0) skewNs.toDouble() / height else fpsNs.toDouble() / height
+        if (rowNs <= 0.0 || bitPeriodNs <= 0L || height <= 0) return
+        if (epochNs < 0) epochNs = ts
+        val frameStart = ts - epochNs
+        val frameEnd = frameStart + (height * rowNs).toLong()
+        val bp = bitPeriodNs
+
+        val firstSlot = Math.floorDiv(frameStart, bp)
+        val lastSlot = Math.floorDiv(frameEnd + bp - 1L, bp)
+        val floor = prof.minOrNull() ?: 0f
+        val peak = prof.maxOrNull() ?: 0f
+        val span = peak - floor
+        val warmCut = floor + 0.15 * span
+        fun merge(dst: RowSample, src: RowSample) {
+            dst.luma = maxOf(dst.luma, src.luma)
+            dst.warm += src.warm
+            dst.rows += src.rows
+        }
+        val frameSamples = ArrayList<RowSample>()
+        var pending: RowSample? = null
+        for (k in firstSlot..lastSlot) {
+            val slotStart = k * bp
+            val slotEnd = slotStart + bp
+            // Use floating-point row times: truncating the 28.5746 us row period to 28 us
+            // accumulated ~0.4 ms per frame and created spurious one-row slots.
+            val t0Row = Math.floor((slotStart - frameStart) / rowNs).toInt()
+            val t1Row = Math.ceil((slotEnd - frameStart) / rowNs).toInt()
+            val (a, b) = if (RS_ROWS_REVERSED)
+                Pair(height - t1Row, height - t0Row) else Pair(t0Row, t1Row)
+            val r0 = a.coerceIn(0, height - 1)
+            val r1 = b.coerceIn(r0 + 1, height)
+            var best = prof[r0]
+            var warm = 0
+            var r = r0
+            while (r < r1) {
+                if (prof[r] > best) best = prof[r]
+                if (prof[r] >= warmCut) warm++
+                r++
+            }
+            val smp = RowSample(slotStart + bp / 2L, best.toInt(), warm, r1 - r0)
+            // Frame-boundary arithmetic leaves one-row slivers. They are neither ON nor OFF;
+            // fold them into the adjacent real slot of the same camera frame.
+            if (r1 - r0 < 12) {
+                val last = frameSamples.lastOrNull()
+                if (last != null) merge(last, smp) else pending = pending?.let { merge(it, smp); it } ?: smp
+            } else {
+                if (pending != null) { merge(smp, pending!!); pending = null }
+                frameSamples.add(smp)
+            }
+        }
+        if (pending != null) {
+            val last = frameSamples.lastOrNull()
+            if (last != null) merge(last, pending!!) else frameSamples.add(pending!!)
+        }
+        rowSamples.addAll(frameSamples)
+        val added = frameSamples.size
+
+        if (++rollingFrames % 30 == 0) {
+            Log.d("UF_RX", "RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
+                "rowNs=${rowNs}ns slots=$added total=${rowSamples.size} " +
+                "lo=${(prof.minOrNull() ?: 0f).toInt()} hi=${(prof.maxOrNull() ?: 0f).toInt()} " +
+                "thr=${threshold.toInt()} swing=${swing.toInt()}")
+        }
+    }
+
     private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
         if (sw <= 0.0) return 0
         val v = ((luma - thr) / (sw / 2.0) * 110.0).toInt()
         return max(-127, min(127, v))
+    }
+
+    /** One soft RS-OOK observation from a slot sample; ambiguous partial stripes become erasures. */
+    private fun softOfRsSample(smp: RowSample): Int {
+        if (smp.rows <= 0) return 0
+        val frac = smp.warm.toDouble() / smp.rows
+        if (frac > 0.10 && frac < 0.25) return 0
+        return softFromLuma((255.0 * frac).toInt(), 0.12 * 255.0 + ambientOffset, 255.0)
     }
 
     /** Frame observation inside [start, end), or an erasure when no camera frame covers it. */
@@ -488,7 +620,8 @@ class UflashRx(
             if (samples[mid].t < start) lo = mid + 1 else hi = mid
         }
         if (lo >= samples.size || samples[lo].t >= end) return 0
-        val v = softFromLuma(samples[lo].luma, thr, sw)
+        val smp = samples[lo]
+        val v = if (rollingShutter) softOfRsSample(smp) else softFromLuma(smp.luma, thr, sw)
         // A 33 ms camera strip drifts across 30 ms slots. When it lands within a few ms of a
         // boundary, timestamp jitter can assign it to the neighbouring (possibly opposite) bit.
         // Attenuate rather than hard-decide those samples; RLL/Viterbi handle soft erasures well.
@@ -521,7 +654,14 @@ class UflashRx(
         fun expectedAt(t: Long): Int {
             if (t < 0) return 0
             val k = (t / bp).toInt()
-            return if (k < UflashFrame.PREAMBLE_BITS) (if (k % 2 == 0) 1 else -1) else 1
+            // The alternating preamble alone is too short at 6 ms/slot: sparse rolling-shutter
+            // samples create several equally good peaks. The following 8 HIGH START bits are
+            // also known, so include them and ignore only the unknown payload.
+            return when {
+                k < UflashFrame.PREAMBLE_BITS -> if (k % 2 == 0) 1 else -1
+                k < UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS -> 1
+                else -> 0
+            }
         }
 
         fun slotValue(t0: Long, k: Int): Int =
@@ -541,7 +681,8 @@ class UflashRx(
             val stop = t0 + needNs
             var score = 0
             while (i < samples.size && samples[i].t < stop) {
-                score += expectedAt(samples[i].t - t0) * softFromLuma(samples[i].luma, thr, sw)
+                val v = if (rollingShutter) softOfRsSample(samples[i]) else softFromLuma(samples[i].luma, thr, sw)
+                score += expectedAt(samples[i].t - t0) * v
                 i++
             }
             return score
@@ -550,26 +691,38 @@ class UflashRx(
         // Lock to the real preamble once. Re-searching the tail would eventually find a
         // repeating PRBS pattern instead, because a 980-bit frame lasts much longer than
         // the preamble and the payload is pseudo-random.
+        val markerPeaks = ArrayList<Pair<Int, Long>>()
         if (lockedT < 0L) {
             if (lastT - firstT < needNs + bp) return
             val coarse = maxOf(500_000L, bp / 4)
             val fine = maxOf(10_000L, bp / 512)
             var bestT = firstT
             var bestScore = Int.MIN_VALUE
+            val peaks = markerPeaks
+            fun offer(sc: Int, tt: Long) {
+                if (sc <= bestScore) return
+                bestScore = sc; bestT = tt
+                peaks.add(sc to tt)
+                if (peaks.size > 40) {
+                    peaks.sortByDescending { it.first }
+                    while (peaks.size > 8) peaks.removeAt(peaks.lastIndex)
+                    bestScore = peaks[0].first; bestT = peaks[0].second
+                }
+            }
             var t = firstT
             while (t + needNs <= lastT) {
-                val sc = scoreAt(t)
-                if (sc > bestScore) { bestScore = sc; bestT = t }
+                offer(scoreAt(t), t)
                 t += coarse
             }
             val refineStart = maxOf(firstT, bestT - coarse)
             val refineEnd = minOf(lastT - needNs, bestT + coarse)
             t = refineStart
             while (t <= refineEnd) {
-                val sc = scoreAt(t)
-                if (sc > bestScore) { bestScore = sc; bestT = t }
+                offer(scoreAt(t), t)
                 t += fine
             }
+            peaks.sortByDescending { it.first }
+            Log.d("UF_RX", "preamble search best=$bestScore t=$bestT span=${(lastT - firstT) / 1_000_000}ms")
             // About needNs/33ms frames carry the preamble; require roughly half of the
             // maximum possible correlation before accepting a lock.
             if (bestScore < 600) return
@@ -578,7 +731,7 @@ class UflashRx(
             Log.d("UF_RX", "preamble lock t=$bestT score=$bestScore")
         }
 
-        val t0 = lockedT
+        var t0 = lockedT
         if (t0 < firstT || t0 > lastT) {
             lockedT = -1L
             lockedScore = 0
@@ -599,13 +752,43 @@ class UflashRx(
         // START comes from the preamble lock: the first START bit is often edge-attenuated
         // below the marker threshold, so searching for an 8-high run picks bit 17 and shifts
         // the whole frame. STOP is searched normally (no erasures at 35 ms).
+        val knownStop = if (rollingShutter && expectedBits > 0) {
+            val convLen = ConvCodec(puncturing).encodedLength(expectedBits)
+            val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
+            UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS + ((bodyLen + 3) / 4) * 5
+        } else -1
         var parsed = UflashLink.parseFrameSoft(
-            soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
+            soft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop, rollingShutter)
+        // Sparse rolling-shutter samples produce several nearly equal marker peaks. Keep the
+        // top candidates and let CRC pick the real frame instead of blindly trusting the
+        // highest correlation value.
+        if (parsed == null && rollingShutter) {
+            for ((_, cand) in markerPeaks.sortedByDescending { it.first }.take(8)) {
+                if (cand == t0) continue
+                if (cand < firstT || cand > lastT || lastT < cand + needNs) continue
+                val n = minOf(2500, ((lastT - cand) / bp).toInt() + 1)
+                if (n < 40) continue
+                val candSoft = ArrayList<Int>(n)
+                for (k in 0 until n) candSoft.add(slotValue(cand, k))
+                val candParsed = UflashLink.parseFrameSoft(
+                    candSoft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop,
+                    rollingShutter)
+                if (candParsed != null) {
+                    parsed = candParsed
+                    t0 = cand
+                    lockedT = cand
+                    soft.clear(); soft.addAll(candSoft)
+                    softBuf = candSoft
+                    Log.d("UF_RX", "phase selected from marker peak rel=${(cand - firstT) / 1_000_000}ms")
+                    break
+                }
+            }
+        }
         // The LED strip is only ~1.7 ms of readout per 33 ms frame. With a 35 ms bit period the
         // strip drifts across a slot, and a sub-millisecond error in the row timestamp model can
         // push a few edge samples into the wrong slot. Refine the preamble phase against CRC.
-        // Do not gate this on the old 980-bit frame length (1477 slots): a 768-bit frame is only
-        // 1172 slots, so the refinement never ran until after TX had finished.
+        // Do not gate this on the old 980-bit frame length (1477 slots): a 768-bit frame is
+        // much shorter, so that gate could delay refinement until after TX had finished.
         if (parsed == null && maxBits >= 100 && UflashLink.lastFailure != "truncated STOP") {
             // At 30 fps the preamble correlation peak is only a few ms wide. Search a full
             // half-bit in fine steps, nearest correction first, and let CRC pick the phase.
@@ -620,7 +803,8 @@ class UflashRx(
                     val altSoft = ArrayList<Int>(altMax)
                     for (k in 0 until altMax) altSoft.add(slotValue(alt, k))
                     val altParsed = UflashLink.parseFrameSoft(
-                        altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
+                        altSoft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop,
+                        rollingShutter)
                     if (altParsed != null) {
                         parsed = altParsed
                         softBuf = altSoft

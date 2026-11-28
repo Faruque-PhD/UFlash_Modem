@@ -53,8 +53,12 @@ class MainActivity : Activity() {
         ConvCodec.RATE_THREE_QUARTERS,
         ConvCodec.RATE_SEVEN_EIGHTHS
     )
-    private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 6L).coerceIn(2L, 200L)
-    private val modulation get() = spMod.selectedItem?.toString() ?: "OOK"
+    private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 2L).coerceIn(1L, 200L)
+    private val modulation get() = when (spMod.selectedItemPosition) {
+        0 -> UflashRx.MOD_ROLLING
+        1 -> "OOK"
+        else -> "4-PPM"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,7 +70,7 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
 
-        root.addView(title("U-Flash modem  -  60FPS_tests (768-bit default)"))
+        root.addView(title("U-Flash modem  -  rolling shutter RS-OOK (768-bit default)"))
         val row0 = LinearLayout(this)
         row0.addView(button("Capability report") { Thread { log(CapabilityReport.build(this)) }.start() }, weight())
         row0.addView(button("Save + share log") { shareLog() }, weight())
@@ -80,17 +84,18 @@ class MainActivity : Activity() {
         root.addView(label("Payload text / hex (used when not random):")); root.addView(etPayload)
         val rowGen = LinearLayout(this)
         rowGen.addView(button("Generate 768-bit") { etPayload.setText(Prbs.bits(768).joinToString("")) }, weight())
+        rowGen.addView(button("RS 180bps target") { applyRollingPreset() }, weight())
         rowGen.addView(button("Clear log") { synchronized(logBuf) { logBuf.clear() }; logView.text = "" }, weight())
         root.addView(rowGen)
 
-        spFec = spinner(fecOptions); spFec.setSelection(3)
-        spMod = spinner(listOf("OOK", "4-PPM"))
+        spFec = spinner(fecOptions); spFec.setSelection(0)
+        spMod = spinner(listOf("RS-OOK (target)", "OOK (legacy)", "4-PPM (legacy)"))
         val rowCfg = LinearLayout(this)
         rowCfg.addView(spFec, weight()); rowCfg.addView(spMod, weight())
         root.addView(label("FEC / modulation:")); root.addView(rowCfg)
 
-        etBitMs = edit("17", "ms per bit")
-        root.addView(label("Bit period (ms) - 60fps test uses 17ms OOK / 17ms PPM sub-slot:")); root.addView(etBitMs)
+        etBitMs = edit("6", "ms per LED slot")
+        root.addView(label("LED slot (ms) - RS target = 2ms + 1/2 FEC (~192 payload bps); 6ms fallback = ~64 payload bps. Neither decoded in HW tests.")); root.addView(etBitMs)
         val rowTx = LinearLayout(this)
         rowTx.addView(button("TX: Send embedding") { send() }, weight())
         rowTx.addView(button("Stop TX") { tx.cancel = true }, weight())
@@ -106,12 +111,12 @@ class MainActivity : Activity() {
         root.addView(rxSpinner)
 
         etExp = edit("300", "exposure us")
-        etIso = edit("100", "ISO")
-        etFps = edit("60", "fps")
+        etIso = edit("400", "ISO")
+        etFps = edit("30", "fps")
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
-        root.addView(label("60FPS_tests: RX uses Camera1 NV21 preview callbacks (>=31fps). Match TX bit period/FEC/modulation. 4-PPM uses full bit-period sub-slots (2x slower)."))
+        root.addView(label("RS-OOK: Camera2 YUV at 30fps; SENSOR_ROLLING_SHUTTER_SKEW maps sensor rows to LED slots. No verified 180bps decode on these A34s."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop() }, weight())
@@ -130,6 +135,19 @@ class MainActivity : Activity() {
         setContentView(ScrollView(this).apply { addView(root) })
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
+    }
+
+    private fun applyRollingPreset() {
+        // Paper-rate candidate: 768 payload bits in a 1997-slot frame at 2 ms/slot is
+        // ~192 payload bps including CRC16, RLL and rate-1/2 FEC. It was tested on both
+        // A34s but never produced a CRC-valid frame; 6 ms is the most stable fallback.
+        spFec.setSelection(0)          // 1/2 rate
+        spMod.setSelection(0)          // RS-OOK
+        etBitMs.setText("2")
+        etExp.setText("300")
+        etIso.setText("400")
+        etFps.setText("30")
+        log("RS-OOK 180bps target preset: 2ms slots, 1/2 FEC, ~192 payload bps (no verified HW decode)")
     }
 
     private fun payloadBits(): List<Int> {
@@ -163,11 +181,14 @@ class MainActivity : Activity() {
         lastSent = payload
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
-        val frame = UflashLink.buildFrame(payload, punc)
+        val frame = UflashLink.buildFrame(payload, punc, mod == UflashRx.MOD_ROLLING)
         // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
         val onAirMs = if (mod == "4-PPM") frame.size * 2L * bitPeriod else frame.size * bitPeriod
-        val bps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
-        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s @ $bps bps, FEC=${fecOptions[spFec.selectedItemPosition]}")
+        val slotBps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
+        val payloadBps = if (onAirMs > 0L) payload.size * 1000.0 / onAirMs else 0.0
+        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s " +
+            "@ ${slotBps.toInt()} slots/s, ${payloadBps.toInt()} payload bps, " +
+            "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod")
         Thread {
             val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
                 runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
@@ -178,12 +199,13 @@ class MainActivity : Activity() {
 
     private fun startRx() {
         val punc = punctureFor[spFec.selectedItemPosition]
+        val expectedPayloadBits = payloadBits().size
         rx.start(
             camIds[rxSpinner.selectedItemPosition],
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc, modulation
+            bitPeriod, punc, modulation, expectedPayloadBits
         ) { bits ->
             runOnUiThread {
                 val ber = if (lastSent.size == bits.size && lastSent.isNotEmpty())

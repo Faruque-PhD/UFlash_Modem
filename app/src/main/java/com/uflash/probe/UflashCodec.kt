@@ -278,6 +278,45 @@ object Crc16 {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Block interleaver for the rolling-shutter channel.
+//
+// This camera reads out for ~20.6 ms of every 33 ms frame, so ~6 consecutive 2 ms LED slots are
+// unobservable at each frame boundary. A K=3 Viterbi decoder cannot span a 6-bit erasure burst.
+// Writing the RLL line row-wise and reading it column-wise spreads one burst into widely separated
+// erasures, which the existing FEC can repair. Only RS-OOK enables it; legacy modes are untouched.
+// ------------------------------------------------------------------------------------------------
+object RsInterleaver {
+    private const val ROWS = 16
+
+    /** Indices of the line bits in transmission order. */
+    private fun order(n: Int): IntArray {
+        val cols = (n + ROWS - 1) / ROWS
+        val out = ArrayList<Int>(n)
+        for (col in 0 until cols) {
+            var row = 0
+            while (row < ROWS) {
+                val i = row * cols + col
+                if (i < n) out.add(i)
+                row++
+            }
+        }
+        return out.toIntArray()
+    }
+
+    fun interleave(bits: List<Int>): List<Int> {
+        val idx = order(bits.size)
+        return List(bits.size) { bits[idx[it]] }
+    }
+
+    fun deinterleave(bits: List<Int>): List<Int> {
+        val idx = order(bits.size)
+        val out = MutableList(bits.size) { 0 }
+        for (j in bits.indices) out[idx[j]] = bits[j]
+        return out
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Frame build / parse.
 // On-air bit order: PREAMBLE | START(1) | LEN(16) | PUNCTURED CONV | RLL | CRC(16) | STOP(0)
 // Note: RLL is applied to [LEN + conv payload + CRC], so the line code protects the whole body.
@@ -299,7 +338,7 @@ object UflashLink {
     }
 
     /** Build the full on-air bit stream for one 980-bit (or any length) embedding. */
-    fun buildFrame(payload: List<Int>, puncturing: IntArray): List<Int> {
+    fun buildFrame(payload: List<Int>, puncturing: IntArray, interleaved: Boolean = false): List<Int> {
         val conv = ConvCodec(puncturing).encode(payload)
         val len = payload.size
         val body = ArrayList<Int>(16 + conv.size + 16)
@@ -311,7 +350,7 @@ object UflashLink {
         val frame = ArrayList<Int>()
         frame.addAll(UflashFrame.PREAMBLE.asList())
         frame.addAll(UflashFrame.START.asList())
-        frame.addAll(line)
+        frame.addAll(if (interleaved) RsInterleaver.interleave(line) else line)
         frame.addAll(UflashFrame.STOP.asList())
         return frame
     }
@@ -326,7 +365,7 @@ object UflashLink {
      */
     fun parseFrameSoft(
         soft: List<Int>, puncturing: IntArray, expectedBits: Int = -1,
-        knownStart: Int = -1, knownStop: Int = -1
+        knownStart: Int = -1, knownStop: Int = -1, interleaved: Boolean = false
     ): Pair<List<Int>, Int>? {
         val hi = 40
         val lo = -40
@@ -390,7 +429,8 @@ object UflashLink {
 
             val lineSoft = ArrayList<Int>()
             for (i in bodyStart until stop) lineSoft.add(soft[i])
-            val (body, bodySoft) = Rll4b5b.decodeSoft(lineSoft)
+            val line = if (interleaved) RsInterleaver.deinterleave(lineSoft) else lineSoft
+            val (body, bodySoft) = Rll4b5b.decodeSoft(line)
             val badRll = 0
             lastDetail = "z=$z badRll=$badRll body=${body.size}"
             if (body.size < 32) continue
