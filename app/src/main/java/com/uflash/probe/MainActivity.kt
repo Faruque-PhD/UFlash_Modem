@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         ConvCodec.RATE_SEVEN_EIGHTHS
     )
     private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 6L).coerceIn(2L, 200L)
+    private val modulation get() = spMod.selectedItem?.toString() ?: "OOK"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,7 +111,7 @@ class MainActivity : Activity() {
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
-        root.addView(label("Bit period / FEC / modulation must match TX."))
+        root.addView(label("Bit period / FEC / modulation must match TX. 4-PPM test uses 35ms sub-slots (2x slower)."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop() }, weight())
@@ -138,22 +139,21 @@ class MainActivity : Activity() {
                 val bs = etPayload.text.toString().toByteArray(Charsets.UTF_8)
                 val out = ArrayList<Int>()
                 for (b in bs) for (i in 7 downTo 0) out.add((b.toInt() shr i) and 1)
-                val target = 980
-                while (out.size < target) out.add(0)
-                out.take(target)
+                // Variable-length experiment: send only the real bits, no 980-bit padding.
+                out
             }
             else -> {
                 val s = etPayload.text.toString().replace(" ", "")
                 val out = ArrayList<Int>()
                 for (c in s) when (c) {
                     '0', '1' -> out.add(c - '0')
-                    in '0'..'9' -> for (i in 3 downTo 0) out.add((c - '0' shr i) and 1)
+                    in '0'..'9' -> for (i in 3 downTo 0) out.add(((c - '0') shr i) and 1)
                     in 'a'..'f', in 'A'..'F' -> {
                         val v = c.digitToInt(16)
                         for (i in 3 downTo 0) out.add((v shr i) and 1)
                     }
                 }
-                if (out.isEmpty()) Prbs.bits(980) else out.take(980)
+                if (out.isEmpty()) Prbs.bits(980) else out
             }
         }
     }
@@ -162,10 +162,12 @@ class MainActivity : Activity() {
         val payload = payloadBits()
         lastSent = payload
         val punc = punctureFor[spFec.selectedItemPosition]
-        val mod = spMod.selectedItem.toString()
+        val mod = modulation
         val frame = UflashLink.buildFrame(payload, punc)
-        val est = frame.size * bitPeriod
-        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${est / 1000.0}s @ ${1000.0 / bitPeriod} bps, FEC=${fecOptions[spFec.selectedItemPosition]}")
+        // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
+        val onAirMs = if (mod == "4-PPM") frame.size * 2L * bitPeriod else frame.size * bitPeriod
+        val bps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
+        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s @ $bps bps, FEC=${fecOptions[spFec.selectedItemPosition]}")
         Thread {
             val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
                 runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
@@ -181,7 +183,7 @@ class MainActivity : Activity() {
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc
+            bitPeriod, punc, modulation
         ) { bits ->
             runOnUiThread {
                 val ber = if (lastSent.size == bits.size && lastSent.isNotEmpty())
