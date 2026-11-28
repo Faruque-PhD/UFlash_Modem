@@ -66,7 +66,7 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
 
-        root.addView(title("U-Flash modem  -  optical embedding link"))
+        root.addView(title("U-Flash modem  -  60FPS_tests (768-bit default)"))
         val row0 = LinearLayout(this)
         row0.addView(button("Capability report") { Thread { log(CapabilityReport.build(this)) }.start() }, weight())
         row0.addView(button("Save + share log") { shareLog() }, weight())
@@ -74,12 +74,12 @@ class MainActivity : Activity() {
 
         // ---- TX panel ------------------------------------------------------------------------
         root.addView(title("TX  (phone with the flashlight)"))
-        spPayloadMode = spinner(listOf("Random 980-bit (PRBS)", "Text message", "Hex bits"))
+        spPayloadMode = spinner(listOf("Random 768-bit (PRBS)", "Text message", "Hex bits"))
         root.addView(label("Payload source:")); root.addView(spPayloadMode)
         etPayload = edit("SOS", "payload text or hex")
         root.addView(label("Payload text / hex (used when not random):")); root.addView(etPayload)
         val rowGen = LinearLayout(this)
-        rowGen.addView(button("Generate 980-bit") { etPayload.setText(Prbs.bits(980).joinToString("")) }, weight())
+        rowGen.addView(button("Generate 768-bit") { etPayload.setText(Prbs.bits(768).joinToString("")) }, weight())
         rowGen.addView(button("Clear log") { synchronized(logBuf) { logBuf.clear() }; logView.text = "" }, weight())
         root.addView(rowGen)
 
@@ -89,8 +89,8 @@ class MainActivity : Activity() {
         rowCfg.addView(spFec, weight()); rowCfg.addView(spMod, weight())
         root.addView(label("FEC / modulation:")); root.addView(rowCfg)
 
-        etBitMs = edit("6", "ms per bit")
-        root.addView(label("Bit period (ms) - 6 ms ~ 167 bps, 5 ms ~ 200 bps:")); root.addView(etBitMs)
+        etBitMs = edit("17", "ms per bit")
+        root.addView(label("Bit period (ms) - 60fps test uses 17ms OOK / 17ms PPM sub-slot:")); root.addView(etBitMs)
         val rowTx = LinearLayout(this)
         rowTx.addView(button("TX: Send embedding") { send() }, weight())
         rowTx.addView(button("Stop TX") { tx.cancel = true }, weight())
@@ -107,11 +107,11 @@ class MainActivity : Activity() {
 
         etExp = edit("300", "exposure us")
         etIso = edit("100", "ISO")
-        etFps = edit("30", "fps")
+        etFps = edit("60", "fps")
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
-        root.addView(label("Bit period / FEC / modulation must match TX. 4-PPM test uses 35ms sub-slots (2x slower)."))
+        root.addView(label("60FPS_tests: RX uses Camera1 NV21 preview callbacks (>=31fps). Match TX bit period/FEC/modulation. 4-PPM uses full bit-period sub-slots (2x slower)."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop() }, weight())
@@ -134,7 +134,7 @@ class MainActivity : Activity() {
 
     private fun payloadBits(): List<Int> {
         return when (spPayloadMode.selectedItemPosition) {
-            0 -> Prbs.bits(980)
+            0 -> Prbs.bits(768)
             1 -> {
                 val bs = etPayload.text.toString().toByteArray(Charsets.UTF_8)
                 val out = ArrayList<Int>()
@@ -153,7 +153,7 @@ class MainActivity : Activity() {
                         for (i in 3 downTo 0) out.add((v shr i) and 1)
                     }
                 }
-                if (out.isEmpty()) Prbs.bits(980) else out
+                if (out.isEmpty()) Prbs.bits(768) else out
             }
         }
     }

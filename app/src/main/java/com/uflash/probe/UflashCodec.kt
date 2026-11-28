@@ -346,8 +346,29 @@ object UflashLink {
         val bodyStart = start + UflashFrame.START_BITS
         var stopRunStart = knownStop
         if (stopRunStart < 0) {
-            // Find the first 8-confident-LOW run. 4B5B limits the body to at most 3 trailing
-            // zeros, so the real STOP marker can start up to 3 bits after this run starts.
+            // Prefer deriving STOP from the LEN field at the head of the RLL body. Searching for
+            // an 8-confident-LOW run is fragile on camera data: one noise-high at the STOP edge
+            // moves the detected run many slots later, which then mis-decodes LEN and the CRC.
+            // LEN is 16 bits = four 5-bit 4B5B groups, independent of where STOP is.
+            var lenDerived = false
+            if (bodyStart + 20 <= soft.size) {
+                val peek = Rll4b5b.decodeSoft(soft.subList(bodyStart, bodyStart + 20)).first
+                if (peek.size >= 4) {
+                    val len = Crc16.fromBits(peek, 0)
+                    if (len in 1..4096) {
+                        lenDerived = true
+                        val convLen = ConvCodec(puncturing).encodedLength(len)
+                        val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
+                        val lineLen = ((bodyLen + 3) / 4) * 5
+                        val derived = bodyStart + lineLen
+                        if (derived <= soft.size - UflashFrame.STOP_BITS) stopRunStart = derived
+                    }
+                }
+            }
+            if (lenDerived && stopRunStart < 0) return fail("truncated STOP")
+        }
+        if (stopRunStart < 0) {
+            // Fallback for a corrupted LEN field: find the first 8-confident-LOW run.
             stopRunStart = -1
             var run = 0
             for (i in bodyStart until soft.size) {

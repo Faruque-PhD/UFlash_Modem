@@ -22,7 +22,8 @@ class GlFrameReader(
     val width: Int,
     val height: Int,
     private val handler: Handler,
-    private val onFrame: (ByteBuffer, Long) -> Unit
+    private val onFrame: (ByteBuffer, Long) -> Unit,
+    private val previewOnly: Boolean = false
 ) {
     private lateinit var display: EGLDisplay
     private lateinit var context: EGLContext
@@ -112,23 +113,25 @@ class GlFrameReader(
         surfaceTexture = SurfaceTexture(externalTex)
         surfaceTexture.setDefaultBufferSize(width, height)
         surface = Surface(surfaceTexture)
-        surfaceTexture.setOnFrameAvailableListener({ st ->
-            makeCurrent()
-            st.updateTexImage()
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-            GLES20.glViewport(0, 0, width, height)
-            GLES20.glUseProgram(program)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTex)
-            GLES20.glUniform1i(texLoc, 0)
-            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf)
-            GLES20.glEnableVertexAttribArray(positionLoc)
-            GLES20.glVertexAttribPointer(positionLoc, 2, GLES20.GL_FLOAT, false, 0, 0)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            pixels.clear()
-            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
-            onFrame(pixels, st.timestamp)
-        }, handler)
+        if (!previewOnly) {
+            surfaceTexture.setOnFrameAvailableListener({ st ->
+                makeCurrent()
+                st.updateTexImage()
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+                GLES20.glViewport(0, 0, width, height)
+                GLES20.glUseProgram(program)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, externalTex)
+                GLES20.glUniform1i(texLoc, 0)
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadBuf)
+                GLES20.glEnableVertexAttribArray(positionLoc)
+                GLES20.glVertexAttribPointer(positionLoc, 2, GLES20.GL_FLOAT, false, 0, 0)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                pixels.clear()
+                GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels)
+                onFrame(pixels, st.timestamp)
+            }, handler)
+        }
         // The context is created on the caller thread. Release it there so the listener thread
         // can make it current; EGL allows a context to be current on only one thread at a time.
         EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)

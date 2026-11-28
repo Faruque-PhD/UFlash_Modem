@@ -48,14 +48,15 @@ class UflashRx(
 ) {
     companion object {
         /**
-         * Camera2 high-speed sessions crash this Samsung HAL, and the legacy Camera1 preview
-         * range stops at 30 fps. Stay on the working 30 fps YUV path.
+         * 60FPS_tests: Camera2 constrained high-speed sessions crash this Samsung HAL, and the
+         * legacy Camera1 GL/SurfaceTexture path returned blank frames. Use Camera1 NV21 preview
+         * callbacks instead: they deliver real pixel buffers, which we timestamp at callback
+         * time and analyse on the RX handler thread.
          */
-        const val USE_HIGH_SPEED = false
+        const val USE_CAMERA1_HIGH_SPEED = true
 
-        /** Hidden CameraCharacteristics key; the public constant is not exposed by the SDK. */
-        private val HIGH_SPEED_CONFIGS = CameraCharacteristics.Key<IntArray>(
-            "android.control.availableHighSpeedVideoConfigurations", IntArray::class.java)
+        /** At or above this fps, bypass the 30-fps Camera2 YUV path. */
+        const val HIGH_SPEED_MIN_FPS = 31
     }
 
     private val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -97,6 +98,12 @@ class UflashRx(
     private var ambientOffset = 0.0
     private var motionReject = 0
 
+    @Volatile private var highSpeedActive = false
+    private var hsFrames = 0
+    private var previewW = 0
+    private var previewH = 0
+    private val hsTimestamps = ArrayDeque<Long>()
+
     private val sensorListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             when (e.sensor.type) {
@@ -132,38 +139,31 @@ class UflashRx(
         stripRow = -1.0
         lastDecodeTryMs = 0L
         motionReject = 0
+        hsFrames = 0
+        hsTimestamps.clear()
 
         val c = cm.getCameraCharacteristics(cameraId)
         val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        val highSpeed = USE_HIGH_SPEED && fps > 60
+        highSpeedActive = USE_CAMERA1_HIGH_SPEED && fps >= HIGH_SPEED_MIN_FPS
         fpsNs = (1e9 / fps).toLong()
-        var hsSize: Size? = null
-        if (highSpeed) {
-            // Constrained high-speed sessions only accept certain sizes. Prefer the smallest
-            // one that reaches the requested fps: GL readback bandwidth is the bottleneck.
-            val cfgs = c.get(HIGH_SPEED_CONFIGS) ?: IntArray(0)
-            // Each entry is (width, height, minFps, maxFps, format) — 5 ints, not 4.
-            var i = 0
-            while (i + 4 < cfgs.size) {
-                val w = cfgs[i]; val h = cfgs[i + 1]; val maxFps = cfgs[i + 3]
-                if (w > 0 && h > 0 && maxFps >= fps &&
-                    (hsSize == null || w * h < hsSize!!.width * hsSize!!.height))
-                    hsSize = Size(w, h)
-                i += 5
-            }
-            log("RX high-speed configs: " + cfgs.joinToString(" "))
-            if (hsSize == null) {
-                log("RX: camera $cameraId has no high-speed mode at $fps fps")
-                return
-            }
-        }
-        val size = if (highSpeed) hsSize!! else {
+        // Camera1 preview callbacks do not expose SENSOR_ROLLING_SHUTTER_SKEW. This A34 rear
+        // camera measured ~20.6 ms in the Camera2 baseline; using the full 33 ms frame period
+        // pushed edge samples into neighbouring slots and broke CRC at 35-50 ms.
+        skewNs = if (highSpeedActive) 20_600_000L else 0L
+
+        val size: Size
+        if (highSpeedActive) {
+            // The actual size is selected inside startCamera1Preview() from Camera1's own
+            // supported-preview list, because Camera2 high-speed size tables differ.
+            size = Size(0, 0)
+        } else {
             val all = map.getOutputSizes(ImageFormat.YUV_420_888).toList()
             val ok = all.filter {
                 val d = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, it)
                 d <= 0 || 1e9 / d >= fps - 0.5
             }
-            (if (ok.isNotEmpty()) ok else all).minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
+            size = (if (ok.isNotEmpty()) ok else all)
+                .minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
         }
         val expRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -171,11 +171,11 @@ class UflashRx(
         if (expRange != null) expNs = expNs.coerceIn(expRange.lower, expRange.upper)
         val isoV = if (isoRange != null) iso.coerceIn(isoRange.lower, isoRange.upper) else iso
         val frameNs = maxOf(fpsNs, expNs + 100_000L)
-        // Maximum diopters (minimum focus distance) maximally defocuses a nearby LED,
-        // spreading its spot over many sensor rows so each bit window sees it.
         val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val focusV = if (minFocus > 0f) minFocus else 0f
-        log("RX camera $cameraId ${size.width}x${size.height} fps=$fps exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation focus=${focusV}d")
+        val sizeLabel = if (highSpeedActive) "Camera1-preview" else "${size.width}x${size.height}"
+        log("RX camera $cameraId $sizeLabel fps=$fps mode=${if (highSpeedActive) "HS-NV21" else "YUV"} " +
+            "exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation focus=${focusV}d")
 
         val ht = HandlerThread("uflashrx").also { it.start() }
         thread = ht
@@ -184,21 +184,11 @@ class UflashRx(
         decodeThread = dt
         decodeHandler = Handler(dt.looper)
 
-        // Camera2 constrained high-speed sessions reject YUV ImageReader surfaces, so use a
-        // SurfaceTexture rendered into an offscreen RGBA FBO and read the pixels back there.
-        val gl: GlFrameReader?
-        val rd: ImageReader?
-        if (highSpeed) {
-            gl = GlFrameReader(size.width, size.height, h) { buf, ts ->
-                try {
-                    analyzeProfile(rowProfileRgba(buf, size.width, size.height), ts, size.height, h)
-                } catch (e: Exception) { log("analyze error: $e") }
-            }
-            glReader = gl
-            rd = null
+        if (highSpeedActive) {
+            @Suppress("DEPRECATION")
+            startCamera1Preview(cameraId, fps, h)
         } else {
-            gl = null
-            rd = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
+            val rd = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
             reader = rd
             rd.setOnImageAvailableListener({ r ->
                 val img = r.acquireLatestImage()
@@ -206,48 +196,21 @@ class UflashRx(
                     try { analyze(img, h) } catch (e: Exception) { log("analyze error: $e") } finally { img.close() }
                 }
             }, h)
-        }
 
-        val metaCb = object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-                skewNs = res.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
-                actualExpNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val metaCb = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    skewNs = res.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+                    actualExpNs = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+                }
             }
-        }
 
-        if (highSpeed) {
-            @Suppress("DEPRECATION")
-            startCamera1HighSpeed(cameraId, size, gl!!, fps)
-        } else cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
-            override fun onOpened(d: CameraDevice) {
-                device = d
-                if (highSpeed) {
-                    val stateCb = object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            session = s
-                            try {
-                                val cc = s as CameraConstrainedHighSpeedCaptureSession
-                                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                                b.addTarget(gl!!.surface)
-                                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
-                                b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                                // A high-speed session forces AUTO control/AE/AWB/AF and FAST
-                                // post-processing, so manual exposure/focus requests are ignored.
-                                cc.setRepeatingBurst(cc.createHighSpeedRequestList(b.build()), metaCb, h)
-                                log("RX streaming high-speed ${size.width}x${size.height} @ ${fps}fps. Point the TX flash at this camera.")
-                            } catch (e: Exception) { log("RX high-speed start failed: $e") }
-                        }
-                        override fun onConfigureFailed(s: CameraCaptureSession) { log("RX configure failed") }
-                    }
-                    try {
-                        @Suppress("DEPRECATION")
-                        d.createConstrainedHighSpeedCaptureSession(listOf(gl!!.surface), stateCb, h)
-                    } catch (e: Exception) { log("RX high-speed configure failed: $e") }
-                } else {
+            cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    device = d
                     val configure = { s: CameraCaptureSession ->
                         session = s
                         val b = d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                        b.addTarget(rd!!.surface)
+                        b.addTarget(rd.surface)
                         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF)
                         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                         b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -267,12 +230,12 @@ class UflashRx(
                         override fun onConfigured(s: CameraCaptureSession) = configure(s)
                         override fun onConfigureFailed(s: CameraCaptureSession) { log("RX configure failed") }
                     }
-                    d.createCaptureSession(listOf(rd!!.surface), cb, h)
+                    d.createCaptureSession(listOf(rd.surface), cb, h)
                 }
-            }
-            override fun onDisconnected(d: CameraDevice) { log("RX disconnected"); d.close() }
-            override fun onError(d: CameraDevice, e: Int) { log("RX error $e"); d.close() }
-        }, h)
+                override fun onDisconnected(d: CameraDevice) { log("RX disconnected"); d.close() }
+                override fun onError(d: CameraDevice, e: Int) { log("RX error $e"); d.close() }
+            }, h)
+        }
 
         sm.registerListener(sensorListener,
             sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE), SensorManager.SENSOR_DELAY_NORMAL)
@@ -280,25 +243,98 @@ class UflashRx(
             sm.getDefaultSensor(Sensor.TYPE_LIGHT), SensorManager.SENSOR_DELAY_NORMAL)
     }
 
+    /**
+     * Validated high-fps path for 60FPS_tests.
+     *
+     * Camera2 constrained high-speed sessions crash this Samsung HAL, and the earlier GL
+     * SurfaceTexture readback produced blank frames. Camera1 preview callbacks return real
+     * NV21 buffers. We use a preview-only SurfaceTexture as the camera sink and analyse the
+     * callback buffers, timestamped with System.nanoTime() at delivery.
+     */
     @Suppress("DEPRECATION")
-    private fun startCamera1HighSpeed(
-        cameraId: String, size: android.util.Size, gl: GlFrameReader, fps: Int
-    ) {
+    private fun startCamera1Preview(cameraId: String, fps: Int, h: Handler) {
         val cam = Camera.open(cameraId.toIntOrNull() ?: 0)
         legacyCamera = cam
         val p = cam.parameters
+
+        val sizes = p.supportedPreviewSizes
+        val targetArea = if (fps >= 90) 640L * 480L else 1280L * 720L
+        val chosen = sizes.minByOrNull {
+            abs(it.width.toLong() * it.height.toLong() - targetArea).toDouble()
+        } ?: sizes.last()
+        previewW = chosen.width
+        previewH = chosen.height
+
         val ranges = p.supportedPreviewFpsRange
-        log("RX Camera1 preview fps ranges: " +
-            ranges.joinToString(" ") { "[${it[0]},${it[1]}]" })
-        val best = ranges.maxByOrNull { it[1] }
-        if (best != null) p.setPreviewFpsRange(best[0], best[1])
-        p.setPreviewSize(size.width, size.height)
+        val rangeText = "RX Camera1 preview fps ranges: " +
+            ranges.joinToString(" ") { "[${it[0]},${it[1]}]" }
+        log(rangeText); Log.d("UF_RX", rangeText)
+        val targetFps = fps * 1000
+        val range = ranges.filter { it[1] >= targetFps }
+            .minByOrNull { abs(it[1] - targetFps) + abs(it[0] - targetFps) / 10.0 }
+            ?: ranges.maxWithOrNull(compareBy<IntArray> { it[0] }.thenBy { it[1] })
+        if (range != null) {
+            p.setPreviewFpsRange(range[0], range[1])
+            val rangeSet = "RX Camera1 fps range set to [${range[0]},${range[1]}] for target $fps, size=${previewW}x${previewH}"
+            log(rangeSet); Log.d("UF_RX", rangeSet)
+        }
+
         p.previewFormat = ImageFormat.NV21
-        cam.setPreviewTexture(gl.surfaceTexture)
+        p.setPreviewSize(previewW, previewH)
+        if (p.supportedFocusModes.contains(Camera.Parameters.FOCUS_MODE_FIXED))
+            p.focusMode = Camera.Parameters.FOCUS_MODE_FIXED
+        if (p.isAutoExposureLockSupported) p.autoExposureLock = false
+        if (p.isAutoWhiteBalanceLockSupported) p.autoWhiteBalanceLock = false
+        p.exposureCompensation = 0
         cam.parameters = p
+
+        // A preview surface is required before startPreview(). We do not read this texture;
+        // the NV21 preview callbacks below are the frames we analyse.
+        glReader = GlFrameReader(previewW, previewH, h, { _, _ -> }, previewOnly = true)
+        // SurfaceTexture carries the camera's real frame timestamp. Pair it with the NV21
+        // preview callback so row samples are not timestamped by callback-delivery jitter.
+        hsTimestamps.clear()
+        glReader!!.surfaceTexture.setOnFrameAvailableListener({ st ->
+            // Some HALs emit 0 for the first frames; that would poison the decode epoch.
+            if (st.timestamp > 0L) hsTimestamps.addLast(st.timestamp)
+        }, h)
+        cam.setPreviewTexture(glReader!!.surfaceTexture)
+
+        val bufSize = previewW * previewH * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8
+        repeat(4) { cam.addCallbackBuffer(ByteArray(bufSize)) }
+        cam.setPreviewCallbackWithBuffer { data, _ ->
+            val copy = data.copyOf()
+            cam.addCallbackBuffer(data)
+            val fallbackTs = System.nanoTime()
+            h.post {
+                val ts = if (hsTimestamps.isNotEmpty()) hsTimestamps.removeFirst() else fallbackTs
+                try {
+                    analyzeNv21(copy, previewW, previewH, ts, h)
+                } catch (e: Exception) {
+                    log("analyze error: $e")
+                }
+            }
+        }
         cam.startPreview()
-        log("RX streaming Camera1 ${size.width}x${size.height} @ $fps fps. " +
+
+        // Lock exposure/white balance after a short warm-up so strip luma is stable. The
+        // per-frame adaptive threshold still compensates for residual brightness changes.
+        h.postDelayed({
+            try {
+                val locked = cam.parameters
+                if (locked.isAutoExposureLockSupported) locked.autoExposureLock = true
+                if (locked.isAutoWhiteBalanceLockSupported) locked.autoWhiteBalanceLock = true
+                cam.parameters = locked
+                log("RX Camera1 AE/AWB locked")
+            } catch (e: Exception) { log("RX AE lock failed: $e") }
+        }, 600)
+
+        log("RX streaming Camera1 NV21 ${previewW}x${previewH} @ $fps fps. " +
             "Point the TX flash at this camera.")
+    }
+
+    private fun analyzeNv21(data: ByteArray, w: Int, h: Int, ts: Long, handler: Handler) {
+        analyzeProfile(rowProfile(java.nio.ByteBuffer.wrap(data), w, 1, w, h), ts, h, handler)
     }
 
     fun stop() {
@@ -306,9 +342,16 @@ class UflashRx(
         try { session?.close() } catch (e: Exception) {}
         try { device?.close() } catch (e: Exception) {}
         try { reader?.close() } catch (e: Exception) {}
-        try { legacyCamera?.stopPreview() } catch (e: Exception) {}
-        try { legacyCamera?.release() } catch (e: Exception) {}
+        try {
+            legacyCamera?.setPreviewCallbackWithBuffer(null)
+            legacyCamera?.stopPreview()
+            legacyCamera?.release()
+        } catch (e: Exception) {}
         legacyCamera = null
+        highSpeedActive = false
+        hsFrames = 0
+        hsTimestamps.clear()
+        skewNs = 0L
         try { glReader?.release() } catch (e: Exception) {}
         thread?.quitSafely()
         decodeThread?.quitSafely()
@@ -354,6 +397,12 @@ class UflashRx(
             swing = frameSwing
         }
         contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
+
+        if (highSpeedActive && ++hsFrames % 30 == 0) {
+            Log.d("UF_RX", "HS frame n=$hsFrames lo=${lo.toInt()} hi=${hi.toInt()} " +
+                "swing=${frameSwing.toInt()} contrast=${"%.1f".format(contrast)} " +
+                "fps=${"%.1f".format(fpsEst)} rows=$height")
+        }
 
         // The LED spot covers ~58 adjacent rows, read out over only ~1.7 ms of the 20.6 ms
         // rolling-shutter skew. Those 58 rows are 58 measurements of the *same* instant, not
@@ -555,7 +604,9 @@ class UflashRx(
         // The LED strip is only ~1.7 ms of readout per 33 ms frame. With a 35 ms bit period the
         // strip drifts across a slot, and a sub-millisecond error in the row timestamp model can
         // push a few edge samples into the wrong slot. Refine the preamble phase against CRC.
-        if (parsed == null && maxBits >= 1477) {
+        // Do not gate this on the old 980-bit frame length (1477 slots): a 768-bit frame is only
+        // 1172 slots, so the refinement never ran until after TX had finished.
+        if (parsed == null && maxBits >= 100 && UflashLink.lastFailure != "truncated STOP") {
             // At 30 fps the preamble correlation peak is only a few ms wide. Search a full
             // half-bit in fine steps, nearest correction first, and let CRC pick the phase.
             val step = maxOf(50_000L, bp / 64)
