@@ -173,6 +173,21 @@ Nonblank frame samples at 1280x720: `lo~35-46`, `hi~249-255`, `swing~204-214`.
 There is **no usable 60/120 fps mode** on this device through either Camera1 preview or Camera2
 high-speed capture (the latter crashes the HAL).
 
+### Rolling-shutter stream-size experiment
+
+To check whether the readout skew is an artifact of the chosen preview resolution, the RS-OOK RX
+was temporarily switched from `1280x720` to smaller Camera2 YUV streams. All of these ran at the
+same ~30 fps, but the smaller streams were **worse**, not better:
+
+| YUV stream | `SENSOR_ROLLING_SHUTTER_SKEW` | `rowNs` | Observed rate |
+|---|---:|---:|---:|
+| `1280x720` (production) | `20.573716 ms` | `28574.605555555554 ns` | ~30 fps |
+| `640x480` (temporary) | `27.358665 ms` | `56997.21875 ns` | ~30 fps |
+| `320x240` (temporary) | `27.358665 ms` | `113994.4375 ns` | ~30 fps |
+
+The experiment was reverted; the production RS-OOK RX keeps `1280x720`. This also means the cameras
+used here do not expose a lower-skew rolling-shutter mode by simply requesting a smaller preview.
+
 ## Test results
 
 ### High-speed path — OOK (RX fps 60)
