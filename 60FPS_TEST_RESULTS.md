@@ -21,6 +21,8 @@ result: **do not claim 180 bps-class transmission on these A34 devices.**
 | Fallback test | 6 ms | 1/2 | 1997 | ~64 payload bps | No decode; ~29% erasures; CRC mismatch |
 | Earlier tuning runs | 2 / 6 ms | 7/8 | 1172 / 1997 | ~192 / ~64 bps | No decode |
 | Row direction reversed | 6 ms | 1/2 | 1997 | ~64 bps | No decode; reverted to `RS_ROWS_REVERSED=false` |
+| Short text `SOS` (24 bits) | 6 ms | 1/2 | 137 | ~29 payload bps | No decode; CRC mismatch |
+| Short text `SOS` (24 bits) | 2 ms | 1/2 | 137 | ~88 payload bps | No decode; CRC mismatch |
 
 The 768-bit payload, CRC16, 4B5B RLL and convolutional FEC were kept unchanged. The rolling mode
 adds an RS-only block interleaver so the camera's readout dead time is spread across the codeword.
@@ -87,7 +89,23 @@ tryDecode span=25116ms lockAt=2209ms maxBits=2500 erasures=718
 parse fail: body/LEN/CRC rejected (start=16 stopRun=1989)
 ```
 
-Neither run emitted `RX decoded frame`, `phase refined`, or `phase selected from marker peak`.
+Short text control, `SOS` = 24 payload bits → 137 on-air slots:
+
+```text
+TX: 24 payload bits -> 137 on-air bits, ~0.822s @ 166 slots/s, 29 payload bps, FEC=1/2 (robust), mod=RS-OOK
+TX done in 819ms
+
+preamble lock t=2014500000 score=1032
+tryDecode span=3816ms lockAt=2011ms maxBits=301 erasures=89
+parse fail: body/LEN/CRC rejected (start=16 stopRun=129) z=3 badRll=0 body=84 len=208 info=24 convLen=52 crc=1c0b/28
+
+# same text at 2 ms/slot
+preamble lock t=1847500000 score=659
+tryDecode span=2320ms lockAt=1846ms maxBits=237 erasures=84
+parse fail: body/LEN/CRC rejected (start=16 stopRun=129)
+```
+
+None of these runs emitted `RX decoded frame`, `phase refined`, or `phase selected from marker peak`.
 The `stopRun=1989` plus 24 preamble/START bits confirms the receiver found the full 1997-slot
 frame boundary; the failure is in the coded body, not a truncated capture.
 
@@ -107,10 +125,15 @@ final tests above.
   acquisition, soft decisions, and unchanged 768-bit CRC/RLL/FEC framing.
 - Verified: APK builds, installs, acquires the preamble, observes the full frame, and produces the
   correct frame length.
-- **Not verified:** decoding. No 768-bit payload has passed CRC on hardware in RS-OOK mode.
+- **Not verified:** decoding. Neither the 768-bit PRBS nor a 24-bit `SOS` text payload has passed
+  CRC on hardware in RS-OOK mode. Short payloads therefore do **not** rescue this implementation.
+- A 10 s transmission of 768 payload bits would require ~5 ms/slot with 1/2 FEC, or ~8.5 ms/slot
+  with 7/8 FEC. Both land in the same failing regime on these phones; the tested 6 ms/1/2 run took
+  ~12 s and still failed.
 - To close this link would need a sensor with shorter rolling skew (or real >30 fps delivery), a
-  stronger/lower-rate code, or a shorter payload — none of which were used here because the task
-  required keeping the existing 768-bit CRC/RLL/FEC format.
+  stronger/lower-rate code, or better optical/signal processing — not merely a smaller payload.
+  None of those changes were used here because the task required keeping the existing 768-bit
+  CRC/RLL/FEC format.
 
 ## Earlier high-fps path conclusion
 
