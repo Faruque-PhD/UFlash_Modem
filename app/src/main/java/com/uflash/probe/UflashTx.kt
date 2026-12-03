@@ -21,6 +21,7 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
     private val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
     @Volatile var cancel = false
+    @Volatile var running = false
 
     fun flashCameraId(): String? = cm.cameraIdList.firstOrNull {
         val c = cm.getCameraCharacteristics(it)
@@ -32,6 +33,7 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
     fun transmit(bits: List<Int>, bitPeriodMs: Long, modulation: String, onProgress: (Int, Int) -> Unit): Long {
         cancel = false
         val id = flashCameraId() ?: run { log("No back camera with flash found"); return 0L }
+        running = true
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
 
         // Build the ON/OFF slot stream the torch will actually follow.
@@ -82,6 +84,7 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
                 if (i % 16 == 0) onProgress(i, slots.size)
             }
         } finally {
+            running = false
             setTorch(false)
             try { cm.setTorchMode(id, false) } catch (e: Exception) {}
         }

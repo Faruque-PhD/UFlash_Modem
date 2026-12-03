@@ -568,20 +568,24 @@ ambiguous.
 ## 8. Current repository state
 
 - Branch: `60FPS_tests`
-- HEAD: `4e0720b`
+- HEAD: latest commit on `60FPS_tests` (see `git log -1`)
 - Working tree: clean
 - Push: none performed
 - Final APK installed on both KX and BH
 - Production RS size: `1280x720`
 - Production defaults: 6 ms / 1/2 FEC fallback; 2 ms / 1/2 target via preset button
 - UI explicitly states that 180 bps has no verified hardware decode
+- Offline/underwater session logging added: persistent file log, wake lock, arm/disarm, public
+  `Documents/UFlashLogs` export, fatal-exception capture, 2 s heartbeat
 
 Final commits:
 
 ```text
-4e0720b Document rolling-shutter preview-size experiment
-d421a83 Document short-text rolling-shutter test failure
-05131ba Implement rolling-shutter RS-OOK physical layer; document failed hardware decode
+Add offline/underwater session logging and controls
+Add consolidated U-Flash test report
+Document rolling-shutter preview-size experiment
+Document short-text rolling-shutter test failure
+Implement rolling-shutter RS-OOK physical layer; document failed hardware decode
 ```
 
 ---
@@ -626,6 +630,7 @@ Repository documents:
 - `PPM_CONSTRAINT_TEST.md` — 35 ms 4-PPM full-payload success on its own branch
 - `UFLASH_MODEM_BRANCH_GUIDE.md` — verified 980-bit OOK baseline, error-rate table, spatial
   multiplexing context
+- `UNDERWATER_120HZ_ROOT.md` — offline/underwater logging, 120 Hz feasibility, and rooting analysis
 - `COMPLETE_TEST_REPORT.md` — this consolidated report
 
 Raw logs in `/tmp/opencode/`:

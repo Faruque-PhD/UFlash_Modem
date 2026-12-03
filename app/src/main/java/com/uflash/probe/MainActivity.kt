@@ -9,8 +9,15 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.text.InputType
+import android.util.Log
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -21,12 +28,12 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
-import java.io.File
 import kotlin.math.abs
 
 class MainActivity : Activity() {
 
     private val logBuf = StringBuilder()
+    private lateinit var sessionLog: SessionLog
     private lateinit var logView: TextView
     private lateinit var statusView: TextView
     private lateinit var decodedView: TextView
@@ -36,6 +43,26 @@ class MainActivity : Activity() {
     private lateinit var rxSpinner: Spinner
     private var camIds: List<String> = emptyList()
     private var lastSent: List<Int> = emptyList()
+    private var lastStatusLogMs = 0L
+    private var offlineArmed = false
+    private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var btnOffline: Button
+    private val offlineHandler = Handler(Looper.getMainLooper())
+    private val offlineHeartbeat = object : Runnable {
+        override fun run() {
+            if (!offlineArmed) return
+            val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                pm.currentThermalStatus else -1
+            val rxActive = if (::rx.isInitialized) rx.active else false
+            val txActive = if (::tx.isInitialized) tx.running else false
+            log("OFFLINE_HEARTBEAT battery=${battery}% thermal=$thermal " +
+                "rxActive=$rxActive txActive=$txActive file=${sessionLog.file.name}")
+            offlineHandler.postDelayed(this, 2_000L)
+        }
+    }
 
     private lateinit var etPayload: EditText
     private lateinit var etBitMs: EditText
@@ -63,18 +90,28 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        sessionLog = SessionLog(this)
+        installCrashHandler()
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         camIds = cm.cameraIdList.toList()
         tx = UflashTx(this) { s -> log(s) }
-        rx = UflashRx(this, { s -> setStatus(s) }, { s -> log(s) })
+        rx = UflashRx(this, { s -> setStatus(s) }, { s -> log(s) }, { s -> log("RX_DIAG $s") })
+        log("Recording started: ${sessionLog.file.name}")
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
 
         root.addView(title("U-Flash modem  -  rolling shutter RS-OOK (768-bit default)"))
         val row0 = LinearLayout(this)
         row0.addView(button("Capability report") { Thread { log(CapabilityReport.build(this)) }.start() }, weight())
-        row0.addView(button("Save + share log") { shareLog() }, weight())
+        row0.addView(button("Share session log") { shareLog() }, weight())
         root.addView(row0)
+        val rowOffline = LinearLayout(this)
+        btnOffline = button("Arm offline run") { setOfflineArmed(!offlineArmed) }
+        rowOffline.addView(btnOffline, weight())
+        rowOffline.addView(button("Export log") { exportSessionLog() }, weight())
+        root.addView(rowOffline)
+        root.addView(label("Offline/underwater: arm before sealing. Events are written immediately; " +
+            "Export copies to Documents/UFlashLogs."))
 
         // ---- TX panel ------------------------------------------------------------------------
         root.addView(title("TX  (phone with the flashlight)"))
@@ -85,7 +122,11 @@ class MainActivity : Activity() {
         val rowGen = LinearLayout(this)
         rowGen.addView(button("Generate 768-bit") { etPayload.setText(Prbs.bits(768).joinToString("")) }, weight())
         rowGen.addView(button("RS 180bps target") { applyRollingPreset() }, weight())
-        rowGen.addView(button("Clear log") { synchronized(logBuf) { logBuf.clear() }; logView.text = "" }, weight())
+        rowGen.addView(button("Clear log view") {
+            synchronized(logBuf) { logBuf.clear() }
+            logView.text = ""
+            log("Log view cleared; recording continues in ${sessionLog.file.name}")
+        }, weight())
         root.addView(rowGen)
 
         spFec = spinner(fecOptions); spFec.setSelection(0)
@@ -119,7 +160,7 @@ class MainActivity : Activity() {
         root.addView(label("RS-OOK: Camera2 YUV at 30fps; SENSOR_ROLLING_SHUTTER_SKEW maps sensor rows to LED slots. No verified 180bps decode on these A34s."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
-        rowRx.addView(button("RX stop") { rx.stop() }, weight())
+        rowRx.addView(button("RX stop") { rx.stop(); log("RX stopped by user") }, weight())
         root.addView(rowRx)
 
         statusView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f; setPadding(0, 12, 0, 12) }
@@ -129,7 +170,10 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(0, 200, 120)); setPadding(0, 8, 0, 8)
         }
         root.addView(decodedView)
-        logView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 10f }
+        logView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE; textSize = 10f
+            text = synchronized(logBuf) { logBuf.toString() }
+        }
         root.addView(logView)
 
         setContentView(ScrollView(this).apply { addView(root) })
@@ -217,25 +261,100 @@ class MainActivity : Activity() {
     }
 
     private fun shareLog() {
-        val f = File(getExternalFilesDir(null), "uflash_modem_log_${System.currentTimeMillis()}.txt")
-        val text = synchronized(logBuf) { logBuf.toString() }
-        f.writeText(text)
-        log("log saved: ${f.absolutePath}")
+        log("Share requested; session file: ${sessionLog.file.absolutePath}")
+        val text = try { sessionLog.file.readText(Charsets.UTF_8) }
+        catch (e: Exception) { synchronized(logBuf) { logBuf.toString() } + "\nLOG_READ_ERROR $e\n" }
         val i = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text) }
-        startActivity(Intent.createChooser(i, "Share modem log"))
+        startActivity(Intent.createChooser(i, "Share U-Flash session log"))
+    }
+
+    private fun exportSessionLog() {
+        val src = sessionLog.file
+        log("EXPORT_REQUEST source=${src.absolutePath} ${UnderwaterLog.exportNote(this)}")
+        Thread {
+            val dest = UnderwaterLog.exportToDocuments(this, src)
+            if (dest != null) log("EXPORT_OK ${dest.absolutePath}")
+            else log("EXPORT_FAIL source=${src.absolutePath} ${UnderwaterLog.exportNote(this)}")
+        }.start()
+    }
+
+    private fun setOfflineArmed(on: Boolean) {
+        if (on == offlineArmed) return
+        offlineArmed = on
+        if (on) {
+            val wl = wakeLock ?: run {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UFlashProbe:OfflineRun").apply {
+                    setReferenceCounted(false)
+                    wakeLock = this
+                }
+            }
+            if (!wl.isHeld) wl.acquire()
+            log("OFFLINE_MODE ON wakeLock=held session=${sessionLog.file.absolutePath} " +
+                UnderwaterLog.exportNote(this))
+            offlineHandler.removeCallbacks(offlineHeartbeat)
+            offlineHandler.post(offlineHeartbeat)
+        } else {
+            offlineHandler.removeCallbacks(offlineHeartbeat)
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+            log("OFFLINE_MODE OFF wakeLock=released session=${sessionLog.file.absolutePath}")
+        }
+        if (::btnOffline.isInitialized)
+            btnOffline.text = if (on) "Disarm offline run" else "Arm offline run"
+    }
+
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                sessionLog.append("FATAL_EXCEPTION thread=${thread.name} " +
+                    "${error.javaClass.name}: ${error.message}\n${Log.getStackTraceString(error)}")
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            } catch (_: Throwable) {
+                // Best effort only; never mask the original crash.
+            }
+            if (previous != null) previous.uncaughtException(thread, error)
+            else android.os.Process.killProcess(android.os.Process.myPid())
+        }
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
         log(if (res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) "Camera permission granted" else "Camera permission DENIED")
     }
 
-    override fun onPause() { super.onPause(); rx.stop(); tx.cancel = true }
+    override fun onPause() {
+        super.onPause()
+        if (!offlineArmed) { rx.stop(); tx.cancel = true }
+        log("APP_PAUSE elapsed_session_ms=${sessionLog.sessionDurationMs()} offlineArmed=$offlineArmed")
+    }
+
+    override fun onDestroy() {
+        offlineHandler.removeCallbacks(offlineHeartbeat)
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+        log("SESSION_END elapsed_session_ms=${sessionLog.sessionDurationMs()} offlineArmed=$offlineArmed")
+        super.onDestroy()
+    }
 
     private fun log(s: String) {
-        synchronized(logBuf) { logBuf.appendLine(s) }
-        runOnUiThread { logView.append(s + "\n") }
+        try { sessionLog.append(s) }
+        catch (e: Exception) { android.util.Log.e("UF_SESSION", "Could not persist session log", e) }
+        val displayText = synchronized(logBuf) {
+            logBuf.appendLine(s)
+            if (logBuf.length > 32_000) logBuf.delete(0, logBuf.length - 24_000)
+            logBuf.toString()
+        }
+        if (::logView.isInitialized) runOnUiThread {
+            if (logView.length() > 32_000) logView.text = displayText else logView.append(s + "\n")
+        }
     }
-    private fun setStatus(s: String) = runOnUiThread { statusView.text = s }
+    private fun setStatus(s: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastStatusLogMs >= 1_000L) {
+            lastStatusLogMs = now
+            log("RX_STATUS ${s.replace('\n', ' ')}")
+        }
+        runOnUiThread { statusView.text = s }
+    }
 
     private fun describe(cm: CameraManager, id: String): String {
         val c = cm.getCameraCharacteristics(id)

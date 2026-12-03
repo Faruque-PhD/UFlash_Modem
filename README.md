@@ -36,6 +36,32 @@ Or copy `app/src/main/java/com/uflash/probe/*.kt` and the manifest permissions i
 - `contrast`: SNR proxy. Under ~5% means no usable stripes.
 - Frames are YUV luma only; sensor rows = image rows (no rotation applied).
 
+## Recording an offline / underwater run
+The app starts a new persistent session log each time it opens. It writes every event immediately
+to the app-specific `files/logs/uflash_session_*.log` directory, so USB or network access is not
+needed during a run and already-written lines survive an app/process exit or crash. Each line has
+UTC wall time and milliseconds since that app session began. The file includes device/app details,
+TX/RX events, receiver diagnostics, fatal exceptions, and one RX status sample per second while RX
+is active.
+
+For a run where the phone will be sealed or submerged:
+
+1. Configure TX/RX as usual.
+2. Tap **Arm offline run**. This holds a partial wake lock, starts a 2-second
+   `OFFLINE_HEARTBEAT` line (battery, thermal state, RX/TX active flags), and prevents
+   `onPause()` from stopping RX/TX if the activity is backgrounded.
+3. Start RX and/or TX, then seal the phone. The app already requests `FLAG_KEEP_SCREEN_ON`; do not
+   press the power button if you want the camera session to stay fully active.
+4. After retrieval, tap **Export log** to copy the current file to
+   `Documents/UFlashLogs/uflash_session_*.txt`, or use **Share session log**.
+5. If USB is available after the run, pull the private file directly:
+   `adb pull /sdcard/Android/data/com.uflash.probe/files/logs/ .`
+   The public export is also visible over MTP/file manager in `Documents/UFlashLogs/`.
+
+Each app launch creates a separate file; **Clear log view** only clears the on-screen history and does
+not erase the recorded session. Offline mode is optional; normal runs still stop RX on pause. See
+`UNDERWATER_120HZ_ROOT.md` for the 120 Hz feasibility and rooting analysis.
+
 ## Decision table (A34)
 | Result | Meaning |
 |---|---|

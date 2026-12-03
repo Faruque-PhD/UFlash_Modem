@@ -44,7 +44,8 @@ import kotlin.math.min
 class UflashRx(
     private val ctx: Context,
     private val status: (String) -> Unit,
-    private val log: (String) -> Unit
+    private val log: (String) -> Unit,
+    private val diagnostic: (String) -> Unit = { Log.d("UF_RX", it) }
 ) {
     companion object {
         /** Paper-style rolling-shutter OOK: one LED ON/OFF slot per 1/bitPeriod second. */
@@ -82,6 +83,7 @@ class UflashRx(
     private var legacyCamera: Camera? = null
     private var fpsNs = 33_333_333L
 
+    @Volatile var active = false
     @Volatile private var skewNs = 0L
     @Volatile private var actualExpNs = 0L
     @Volatile private var fpsEst = 0.0
@@ -144,6 +146,7 @@ class UflashRx(
         onDecodedFn: (List<Int>) -> Unit
     ) {
         stop()
+        active = true
         puncturing = punct
         modulation = modulationArg
         rollingShutter = modulationArg == MOD_ROLLING
@@ -265,8 +268,8 @@ class UflashRx(
                     }
                     d.createCaptureSession(listOf(rd.surface), cb, h)
                 }
-                override fun onDisconnected(d: CameraDevice) { log("RX disconnected"); d.close() }
-                override fun onError(d: CameraDevice, e: Int) { log("RX error $e"); d.close() }
+                override fun onDisconnected(d: CameraDevice) { active = false; log("RX disconnected"); d.close() }
+                override fun onError(d: CameraDevice, e: Int) { active = false; log("RX error $e"); d.close() }
             }, h)
         }
 
@@ -371,6 +374,7 @@ class UflashRx(
     }
 
     fun stop() {
+        active = false
         try { session?.stopRepeating() } catch (e: Exception) {}
         try { session?.close() } catch (e: Exception) {}
         try { device?.close() } catch (e: Exception) {}
@@ -440,7 +444,7 @@ class UflashRx(
         contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
 
         if (highSpeedActive && ++hsFrames % 30 == 0) {
-            Log.d("UF_RX", "HS frame n=$hsFrames lo=${lo.toInt()} hi=${hi.toInt()} " +
+            diagnostic("HS frame n=$hsFrames lo=${lo.toInt()} hi=${hi.toInt()} " +
                 "swing=${frameSwing.toInt()} contrast=${"%.1f".format(contrast)} " +
                 "fps=${"%.1f".format(fpsEst)} rows=$height")
         }
@@ -491,7 +495,7 @@ class UflashRx(
         val decodeNow = System.currentTimeMillis()
         if (!decodeBusy && decodeNow - lastDecodeTryMs >= 1000 &&
             swing > 0.0 && rowSamples.size >= 100) {
-            Log.d("UF_RX", "DECODE POST busy=$decodeBusy dt=${decodeNow - lastDecodeTryMs} " +
+            diagnostic("DECODE POST busy=$decodeBusy dt=${decodeNow - lastDecodeTryMs} " +
                 "swing=${swing.toInt()} samples=${rowSamples.size} handler=${decodeHandler != null}")
             lastDecodeTryMs = decodeNow
             decodeBusy = true
@@ -586,7 +590,7 @@ class UflashRx(
         val added = frameSamples.size
 
         if (++rollingFrames % 30 == 0) {
-            Log.d("UF_RX", "RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
+            diagnostic("RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
                 "rowNs=${rowNs}ns slots=$added total=${rowSamples.size} " +
                 "lo=${(prof.minOrNull() ?: 0f).toInt()} hi=${(prof.maxOrNull() ?: 0f).toInt()} " +
                 "thr=${threshold.toInt()} swing=${swing.toInt()}")
@@ -722,13 +726,13 @@ class UflashRx(
                 t += fine
             }
             peaks.sortByDescending { it.first }
-            Log.d("UF_RX", "preamble search best=$bestScore t=$bestT span=${(lastT - firstT) / 1_000_000}ms")
+            diagnostic("preamble search best=$bestScore t=$bestT span=${(lastT - firstT) / 1_000_000}ms")
             // About needNs/33ms frames carry the preamble; require roughly half of the
             // maximum possible correlation before accepting a lock.
             if (bestScore < 600) return
             lockedT = bestT
             lockedScore = bestScore
-            Log.d("UF_RX", "preamble lock t=$bestT score=$bestScore")
+            diagnostic("preamble lock t=$bestT score=$bestScore")
         }
 
         var t0 = lockedT
@@ -745,7 +749,7 @@ class UflashRx(
         for (k in 0 until maxBits) soft.add(slotValue(t0, k))
         softBuf = soft
         val erasures = soft.count { it == 0 }
-        Log.d("UF_RX", "tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
+        diagnostic("tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "lockAt=${(t0 - firstT) / 1_000_000}ms maxBits=$maxBits erasures=$erasures")
 
         // Variable-length experiment: read LEN from the frame instead of assuming 980 bits.
@@ -779,7 +783,7 @@ class UflashRx(
                     lockedT = cand
                     soft.clear(); soft.addAll(candSoft)
                     softBuf = candSoft
-                    Log.d("UF_RX", "phase selected from marker peak rel=${(cand - firstT) / 1_000_000}ms")
+                    diagnostic("phase selected from marker peak rel=${(cand - firstT) / 1_000_000}ms")
                     break
                 }
             }
@@ -808,7 +812,7 @@ class UflashRx(
                     if (altParsed != null) {
                         parsed = altParsed
                         softBuf = altSoft
-                        Log.d("UF_RX", "phase refined by ${sign * mag * step / 1000}us")
+                        diagnostic("phase refined by ${sign * mag * step / 1000}us")
                         done = true
                         break
                     }
@@ -831,7 +835,7 @@ class UflashRx(
             }
             log("RX decoded frame #$decodedCount (${payload.size} bits, lock=$score)")
         } else {
-            Log.d("UF_RX", "parse fail: ${UflashLink.lastFailure}")
+            diagnostic("parse fail: ${UflashLink.lastFailure}")
         }
     }
 
@@ -905,7 +909,7 @@ class UflashRx(
             if (bestScore < 600) return
             lockedT = bestT
             lockedScore = bestScore
-            Log.d("UF_RX", "PPM preamble lock t=$bestT score=$bestScore")
+            diagnostic("PPM preamble lock t=$bestT score=$bestScore")
         }
 
         val t0 = lockedT
@@ -960,7 +964,7 @@ class UflashRx(
         }
 
         val (soft, erasures) = softAt(t0)
-        Log.d("UF_RX", "PPM tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
+        diagnostic("PPM tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "bit=${bp / 1_000_000}ms lockAt=${(t0 - firstT) / 1_000_000}ms " +
             "symbols=${soft.size / 2} erasures=$erasures")
 
@@ -981,7 +985,7 @@ class UflashRx(
                         altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
                     if (altParsed != null) {
                         parsed = altParsed
-                        Log.d("UF_RX", "PPM phase refined by ${sign * mag * step / 1000}us erasures=$altEr")
+                        diagnostic("PPM phase refined by ${sign * mag * step / 1000}us erasures=$altEr")
                         done = true
                         break
                     }
@@ -1005,7 +1009,7 @@ class UflashRx(
             }
             log("RX decoded frame #$decodedCount (${payload.size} bits, PPM, lock=$score)")
         } else {
-            Log.d("UF_RX", "PPM parse fail: ${UflashLink.lastFailure}")
+            diagnostic("PPM parse fail: ${UflashLink.lastFailure}")
         }
     }
 
