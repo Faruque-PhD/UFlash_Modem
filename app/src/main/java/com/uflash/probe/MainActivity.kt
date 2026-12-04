@@ -28,6 +28,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import java.util.Locale
 import kotlin.math.abs
 
 class MainActivity : Activity() {
@@ -243,18 +244,33 @@ class MainActivity : Activity() {
 
     private fun startRx() {
         val punc = punctureFor[spFec.selectedItemPosition]
-        val expectedPayloadBits = payloadBits().size
+        val reference = payloadBits()
+        val refSource = when (spPayloadMode.selectedItemPosition) {
+            0 -> "PRBS(seed=0xACE1)"
+            1 -> "text"
+            else -> "hex"
+        }
+        log("RX_REFERENCE source=$refSource bits=${reference.size} crc16=${Crc16.compute(reference)}")
         rx.start(
             camIds[rxSpinner.selectedItemPosition],
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc, modulation, expectedPayloadBits
+            bitPeriod, punc, modulation, reference.size, reference
         ) { bits ->
             runOnUiThread {
-                val ber = if (lastSent.size == bits.size && lastSent.isNotEmpty())
-                    "  BER=%.2f%%".format(100.0 * bits.indices.count { lastSent[it] != bits[it] } / bits.size.toDouble())
-                else ""
+                val m = rx.metricsSnapshot()
+                val ber = when {
+                    m.ber != null -> String.format(
+                        Locale.US, "  BER=%.3f%% (%d/%d)", m.ber * 100.0,
+                        m.bitErrors, m.bitsCompared)
+                    lastSent.size == bits.size && lastSent.isNotEmpty() -> {
+                        val errors = bits.indices.count { lastSent[it] != bits[it] }
+                        String.format(Locale.US, "  BER=%.3f%% (%d/%d)",
+                            100.0 * errors / bits.size, errors, bits.size)
+                    }
+                    else -> ""
+                }
                 decodedView.text = "decoded ${bits.size} bits${ber}: ${bits.joinToString("").take(80)}"
             }
         }
@@ -352,8 +368,36 @@ class MainActivity : Activity() {
         if (now - lastStatusLogMs >= 1_000L) {
             lastStatusLogMs = now
             log("RX_STATUS ${s.replace('\n', ' ')}")
+            if (::rx.isInitialized) logLinkMetrics(rx.metricsSnapshot())
         }
         runOnUiThread { statusView.text = s }
+    }
+
+    /**
+     * Persist link-quality numbers separately from the human-readable status line.
+     *
+     * BER is only present when RX has a reference payload. PER is attempt-based: failed
+     * frame-decode attempts divided by all frame-decode attempts. SNR is an optical luma
+     * estimate, not an RF SNR.
+     */
+    private fun logLinkMetrics(m: RxLinkMetrics) {
+        val ber = m.ber?.let { String.format(Locale.US, "%.6f", it) } ?: "NA"
+        val berPct = m.ber?.let { String.format(Locale.US, "%.3f", it * 100.0) } ?: "NA"
+        val per = m.perAttempt?.let { String.format(Locale.US, "%.4f", it) } ?: "NA"
+        val perPct = m.perAttempt?.let { String.format(Locale.US, "%.2f", it * 100.0) } ?: "NA"
+        log(String.format(
+            Locale.US,
+            "LINK_METRIC fps=%.1f snr_db_est=%.2f luma_lo=%.1f luma_hi=%.1f " +
+                "luma_swing=%.1f noise_sigma=%.2f ber=%s ber_pct=%s " +
+                "bit_errors=%d bits_compared=%d per_attempt=%s per_attempt_pct=%s " +
+                "attempts=%d failures=%d decoded=%d erasures=%d soft_bits=%d " +
+                "erasure_rate=%.4f skew_ms=%.3f row_ns=%.2f lock_score=%d failure=%s",
+            m.fps, m.snrDbEst, m.lumaLo, m.lumaHi, m.lumaSwing, m.noiseSigma,
+            ber, berPct, m.bitErrors, m.bitsCompared, per, perPct,
+            m.decodeAttempts, m.decodeFailures, m.decodedFrames,
+            m.erasures, m.softBits, m.erasureRate, m.skewMs, m.rowNs,
+            m.lockScore, m.lastFailure.ifEmpty { "none" }
+        ))
     }
 
     private fun describe(cm: CameraManager, id: String): String {

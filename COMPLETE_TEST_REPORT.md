@@ -577,6 +577,9 @@ ambiguous.
 - UI explicitly states that 180 bps has no verified hardware decode
 - Offline/underwater session logging added: persistent file log, wake lock, arm/disarm, public
   `Documents/UFlashLogs` export, fatal-exception capture, 2 s heartbeat
+- Persisted link metrics added: `LINK_METRIC` once per second with BER against the configured
+  reference, attempt-based PER, optical SNR estimate, erasure rate, luma/noise, skew/row timing,
+  lock score, and last decode failure; `RX_BER` at each CRC-valid decode
 
 Final commits:
 

@@ -224,15 +224,41 @@ Location:
   - TX slot count/rate/estimated time/actual duration;
   - RX camera geometry, rolling-shutter skew, streaming start;
   - `RX_STATUS` once per second (fps, threshold, swing, contrast, soft bits, decoded count);
+  - `LINK_METRIC` once per second with the persisted link measurements:
+    - `snr_db_est`, `luma_lo`, `luma_hi`, `luma_swing`, `noise_sigma`;
+    - `ber`, `ber_pct`, `bit_errors`, `bits_compared`;
+    - `per_attempt`, `per_attempt_pct`, `attempts`, `failures`, `decoded`;
+    - `erasures`, `soft_bits`, `erasure_rate`, `skew_ms`, `row_ns`, `lock_score`, `failure`;
+  - `RX_BER` at each CRC-valid decode, or an explicit `available=false` line when no reference is
+    configured;
   - `RX_DIAG RS frame ...` every 30 rolling frames (skew, row time, slot count, luma min/max,
-    threshold, swing);
+    threshold, swing, SNR estimate, noise);
   - decoded frames and CRC/parse failures;
   - `APP_PAUSE`, `SESSION_END`.
+
+### Metric definitions and limits
+
+- **BER** is the fraction of decoded payload bits that differ from the receiver's configured
+  reference. It is only meaningful when both phones use the same payload:
+  - keep both on the default `Random 768-bit (PRBS)`, which is deterministic (`seed=0xACE1`), or
+  - enter the same text/hex payload on both phones before starting RX/TX.
+  The receiver logs `RX_REFERENCE source=... bits=... crc16=...` at start so the reference can be
+  checked after the run.
+- **PER** is `failures / attempts` for frame-decode attempts. It is an attempt-based packet error
+  rate, not a count of transmitted packets: the link currently has no per-frame sequence number, so
+  a true end-to-end sent-packet PER cannot be reconstructed from these logs.
+- **SNR** is `20 log10(luma_swing / (2 * dark-row sigma))`, an optical luma estimate from the same
+  camera frame. It is useful for comparing underwater distances/turbidity and for diagnosing a
+  weak or saturated stripe, but it is not an RF SNR and is not calibrated in absolute optical power.
+- **Erasure rate** is the fraction of sampled soft bits that are exactly zero (no reliable
+  ON/OFF decision). It is a direct indicator of missing rows, frame gaps, and phase/timing error.
 
 ### Underwater procedure
 
 1. Install the current APK on both phones and grant camera permission.
 2. Configure the desired mode. For a decodable test use **OOK, 35 ms, FEC 7/8, RX fps 30**.
+   Keep the payload source identical on both phones: default `Random 768-bit (PRBS)`, or the same
+   text/hex string. BER is not reported if the receiver has no matching reference.
 3. On RX: press **RX start**. On TX: press **TX: Send embedding**.
 4. Tap **Arm offline run** on both phones before sealing. Confirm the log line
    `OFFLINE_MODE ON wakeLock=held`.
@@ -247,16 +273,21 @@ Location:
 7. Analyze at least:
    - `OFFLINE_HEARTBEAT` for battery/thermal and RX/TX state;
    - `RX_STATUS` for fps/contrast/soft-bit growth;
-   - `RX_DIAG RS frame` for luma swing, threshold, slot count;
+   - `LINK_METRIC` for BER, attempt-based PER, optical SNR estimate, erasures, and timing;
+   - `RX_BER` and `RX_REFERENCE` to confirm the reference payload used for BER;
+   - `RX_DIAG RS frame` for luma swing, threshold, slot count, SNR and noise;
    - `RX decoded frame` / `parse fail` for success or CRC failure;
    - `FATAL_EXCEPTION` for crashes.
 
 ### What the logs will and will not show
 
-They will show receiver fps, contrast, luma swing, soft-bit count, frame boundary diagnostics, decode
+They will show receiver fps, contrast, luma swing, optical SNR estimate, soft-bit count, erasure
+rate, BER against the configured reference, attempt-based PER, frame boundary diagnostics, decode
 attempts, and crashes. They will **not** contain full raw camera frames or every logcat line; storing
 full frames underwater would require a much larger capture path. If you need per-frame raw data,
-that is a separate high-volume logging mode and should be budgeted for storage.
+that is a separate high-volume logging mode and should be budgeted for storage. A true sent-packet
+PER would also need a frame counter in the protocol; the current value is explicitly
+`per_attempt`.
 
 ---
 

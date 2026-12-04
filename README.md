@@ -33,7 +33,7 @@ Or copy `app/src/main/java/com/uflash/probe/*.kt` and the manifest permissions i
 - `edges/frame` and `median edge spacing (rows)`: the edge-timestamp view. Spacing x row time = time between toggles.
 - `toggles/s from edges`: should match the TX rate if row time is right.
 - `autocorr period`: stripe period for fast square waves (>= 2 periods per frame).
-- `contrast`: SNR proxy. Under ~5% means no usable stripes.
+- `contrast`: optical luma contrast. Under ~5% means no usable stripes.
 - Frames are YUV luma only; sensor rows = image rows (no rotation applied).
 
 ## Recording an offline / underwater run
@@ -43,6 +43,14 @@ needed during a run and already-written lines survive an app/process exit or cra
 UTC wall time and milliseconds since that app session began. The file includes device/app details,
 TX/RX events, receiver diagnostics, fatal exceptions, and one RX status sample per second while RX
 is active.
+
+Each status sample also writes a `LINK_METRIC` line with persisted link measurements:
+`snr_db_est`, `luma_lo/hi/swing`, `noise_sigma`, `ber`, `bit_errors`, `bits_compared`,
+`per_attempt`, `attempts`, `failures`, `decoded`, `erasures`, `erasure_rate`, `skew_ms`,
+`row_ns`, `lock_score`, and the last decode failure. BER is available only when RX has the same
+reference payload as TX: use the default deterministic `Random 768-bit (PRBS)` on both phones, or
+type the same text/hex on both. PER is decode-attempt based, not a per-transmitted-packet count.
+SNR is an optical luma estimate from the camera image, not an RF SNR.
 
 For a run where the phone will be sealed or submerged:
 

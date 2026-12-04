@@ -27,8 +27,10 @@ import android.util.Range
 import android.util.Size
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * U-Flash optical receiver.
@@ -93,6 +95,23 @@ class UflashRx(
     @Volatile private var decodedCount = 0
     @Volatile private var lastDecoded = ""
 
+    // Persisted link metrics. These are snapshots of receiver measurements, not RF measurements.
+    @Volatile private var referenceBits: List<Int> = emptyList()
+    @Volatile private var decodeAttempts = 0L
+    @Volatile private var decodeFailures = 0L
+    @Volatile private var lastErasures = 0
+    @Volatile private var lastSoftBits = 0
+    @Volatile private var lastBer: Double? = null
+    @Volatile private var lastBitErrors = -1
+    @Volatile private var lastBitsCompared = 0
+    @Volatile private var lumaLo = 0.0
+    @Volatile private var lumaHi = 0.0
+    @Volatile private var lumaSwing = 0.0
+    @Volatile private var noiseSigma = 0.0
+    @Volatile private var snrDbEst = 0.0
+    @Volatile private var lastDecodeFailure = ""
+    @Volatile private var currentHeight = 0
+
     private var bitPeriodNs = 0L
     private var subPeriodNs = 0L
     private var modulation = "OOK"
@@ -143,6 +162,7 @@ class UflashRx(
         cameraId: String, exposureUs: Long, iso: Int, fps: Int,
         bitPeriodMs: Long, punct: IntArray, modulationArg: String,
         expectedPayloadBits: Int = -1,
+        referencePayload: List<Int> = emptyList(),
         onDecodedFn: (List<Int>) -> Unit
     ) {
         stop()
@@ -150,7 +170,10 @@ class UflashRx(
         puncturing = punct
         modulation = modulationArg
         rollingShutter = modulationArg == MOD_ROLLING
-        expectedBits = if (rollingShutter) expectedPayloadBits else -1
+        referenceBits = referencePayload.toList()
+        expectedBits = if (rollingShutter) {
+            if (referenceBits.isNotEmpty()) referenceBits.size else expectedPayloadBits
+        } else -1
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
         subPeriodNs = maxOf(1L, bitPeriodMs) * 1_000_000L
@@ -158,6 +181,15 @@ class UflashRx(
         softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
         lockedT = -1L; lockedScore = 0
         decodedCount = 0
+        decodeAttempts = 0L
+        decodeFailures = 0L
+        lastErasures = 0
+        lastSoftBits = 0
+        lastBer = null
+        lastBitErrors = -1
+        lastBitsCompared = 0
+        lastDecodeFailure = ""
+        currentHeight = 0
         stripRow = -1.0
         lastDecodeTryMs = 0L
         skewLogged = false
@@ -442,11 +474,22 @@ class UflashRx(
             }
         }
         contrast = if (hi + lo > 0) frameSwing / (hi + lo) * 100.0 else 0.0
+        currentHeight = height
+        lumaLo = lo
+        lumaHi = hi
+        lumaSwing = frameSwing
+        noiseSigma = estimateNoiseSigma(prof, lo, hi)
+        // This is an optical OOK SNR proxy: on/off luma separation against dark-row noise.
+        // It is not an RF SNR and it is not calibrated in absolute optical power.
+        snrDbEst = if (frameSwing > 0.0 && noiseSigma > 0.0) {
+            (20.0 * log10(max(1.0, frameSwing) / max(1.0, 2.0 * noiseSigma)))
+                .coerceIn(-20.0, 80.0)
+        } else 0.0
 
         if (highSpeedActive && ++hsFrames % 30 == 0) {
             diagnostic("HS frame n=$hsFrames lo=${lo.toInt()} hi=${hi.toInt()} " +
                 "swing=${frameSwing.toInt()} contrast=${"%.1f".format(contrast)} " +
-                "fps=${"%.1f".format(fpsEst)} rows=$height")
+                "snr=${"%.1f".format(snrDbEst)}dB fps=${"%.1f".format(fpsEst)} rows=$height")
         }
 
         if (rollingShutter) {
@@ -593,8 +636,34 @@ class UflashRx(
             diagnostic("RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
                 "rowNs=${rowNs}ns slots=$added total=${rowSamples.size} " +
                 "lo=${(prof.minOrNull() ?: 0f).toInt()} hi=${(prof.maxOrNull() ?: 0f).toInt()} " +
-                "thr=${threshold.toInt()} swing=${swing.toInt()}")
+                "thr=${threshold.toInt()} swing=${swing.toInt()} " +
+                "snr=${"%.1f".format(snrDbEst)}dB noise=${"%.1f".format(noiseSigma)}")
         }
+    }
+
+    /**
+     * Estimate the camera luma noise from rows that are clearly dark. The ROI is normally
+     * dominated by dark rows, so this measures the noise floor without being pulled up by the
+     * bright LED stripe. Returns 0 when there are too few dark rows to make an estimate.
+     */
+    private fun estimateNoiseSigma(prof: FloatArray, lo: Double, hi: Double): Double {
+        if (prof.size < 8 || hi <= lo) return 0.0
+        val darkCut = lo + 0.25 * (hi - lo)
+        var sum = 0.0
+        var sumSq = 0.0
+        var n = 0
+        for (v in prof) {
+            if (v <= darkCut) {
+                val d = v.toDouble()
+                sum += d
+                sumSq += d * d
+                n++
+            }
+        }
+        if (n < 8) return 0.0
+        val mean = sum / n
+        val variance = max(0.0, sumSq / n - mean * mean)
+        return sqrt(variance)
     }
 
     private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
@@ -749,6 +818,8 @@ class UflashRx(
         for (k in 0 until maxBits) soft.add(slotValue(t0, k))
         softBuf = soft
         val erasures = soft.count { it == 0 }
+        lastSoftBits = soft.size
+        lastErasures = erasures
         diagnostic("tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "lockAt=${(t0 - firstT) / 1_000_000}ms maxBits=$maxBits erasures=$erasures")
 
@@ -761,6 +832,7 @@ class UflashRx(
             val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
             UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS + ((bodyLen + 3) / 4) * 5
         } else -1
+        decodeAttempts++
         var parsed = UflashLink.parseFrameSoft(
             soft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop, rollingShutter)
         // Sparse rolling-shutter samples produce several nearly equal marker peaks. Keep the
@@ -820,11 +892,11 @@ class UflashRx(
                 if (done) break
             }
         }
+        lastSoftBits = softBuf.size
+        lastErasures = softBuf.count { it == 0 }
         if (parsed != null) {
             val payload = parsed.first
-            decodedCount++
-            lastDecoded = payload.joinToString("")
-            onDecoded?.invoke(payload)
+            recordDecoded(payload, "RS")
             val score = lockedScore
             cameraHandler.post {
                 rowSamples.clear()
@@ -835,7 +907,9 @@ class UflashRx(
             }
             log("RX decoded frame #$decodedCount (${payload.size} bits, lock=$score)")
         } else {
-            diagnostic("parse fail: ${UflashLink.lastFailure}")
+            decodeFailures++
+            lastDecodeFailure = UflashLink.lastFailure
+            diagnostic("parse fail: $lastDecodeFailure")
         }
     }
 
@@ -964,11 +1038,16 @@ class UflashRx(
         }
 
         val (soft, erasures) = softAt(t0)
+        softBuf = ArrayList(soft)
+        lastSoftBits = soft.size
+        lastErasures = erasures
         diagnostic("PPM tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "bit=${bp / 1_000_000}ms lockAt=${(t0 - firstT) / 1_000_000}ms " +
             "symbols=${soft.size / 2} erasures=$erasures")
 
-        var parsed = if (soft.size >= 40)
+        val attempted = soft.size >= 40
+        if (attempted) decodeAttempts++
+        var parsed = if (attempted)
             UflashLink.parseFrameSoft(soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
         else null
 
@@ -985,6 +1064,9 @@ class UflashRx(
                         altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
                     if (altParsed != null) {
                         parsed = altParsed
+                        softBuf = ArrayList(altSoft)
+                        lastSoftBits = altSoft.size
+                        lastErasures = altEr
                         diagnostic("PPM phase refined by ${sign * mag * step / 1000}us erasures=$altEr")
                         done = true
                         break
@@ -994,11 +1076,11 @@ class UflashRx(
             }
         }
 
+        lastSoftBits = softBuf.size
+        lastErasures = softBuf.count { it == 0 }
         if (parsed != null) {
             val payload = parsed.first
-            decodedCount++
-            lastDecoded = payload.joinToString("")
-            onDecoded?.invoke(payload)
+            recordDecoded(payload, "PPM")
             val score = lockedScore
             cameraHandler.post {
                 rowSamples.clear()
@@ -1009,8 +1091,69 @@ class UflashRx(
             }
             log("RX decoded frame #$decodedCount (${payload.size} bits, PPM, lock=$score)")
         } else {
-            diagnostic("PPM parse fail: ${UflashLink.lastFailure}")
+            if (attempted) decodeFailures++
+            lastDecodeFailure = UflashLink.lastFailure
+            diagnostic("PPM parse fail: $lastDecodeFailure")
         }
+    }
+
+    /** Record a CRC-valid payload, its BER against the configured reference, and the counters. */
+    private fun recordDecoded(payload: List<Int>, tag: String) {
+        decodedCount++
+        lastDecoded = payload.joinToString("")
+        lastDecodeFailure = ""
+        val ref = referenceBits
+        if (ref.isNotEmpty() && ref.size == payload.size) {
+            var errors = 0
+            for (i in payload.indices) if (payload[i] != ref[i]) errors++
+            lastBitErrors = errors
+            lastBitsCompared = payload.size
+            lastBer = errors.toDouble() / payload.size
+            log(String.format(
+                Locale.US,
+                "RX_BER tag=%s bits=%d errors=%d ber=%.6f (%.3f%%) reference=configured",
+                tag, payload.size, errors, lastBer!!, lastBer!! * 100.0))
+        } else {
+            lastBitErrors = -1
+            lastBitsCompared = 0
+            lastBer = null
+            log("RX_BER tag=$tag available=false reason=" +
+                if (ref.isEmpty()) "no_reference" else "size_mismatch ref=${ref.size} got=${payload.size}")
+        }
+        onDecoded?.invoke(payload)
+    }
+
+    /** Snapshot for the persistent session log; all fields are receiver-side measurements. */
+    fun metricsSnapshot(): RxLinkMetrics {
+        val attempts = decodeAttempts
+        val failures = decodeFailures
+        val rowNs = if (skewNs > 0L && currentHeight > 0) {
+            skewNs.toDouble() / currentHeight
+        } else 0.0
+        return RxLinkMetrics(
+            fps = fpsEst,
+            threshold = threshold,
+            contrastPct = contrast,
+            lumaLo = lumaLo,
+            lumaHi = lumaHi,
+            lumaSwing = lumaSwing,
+            noiseSigma = noiseSigma,
+            snrDbEst = snrDbEst,
+            softBits = lastSoftBits,
+            erasures = lastErasures,
+            erasureRate = if (lastSoftBits > 0) lastErasures.toDouble() / lastSoftBits else 0.0,
+            decodeAttempts = attempts,
+            decodeFailures = failures,
+            decodedFrames = decodedCount.toLong(),
+            perAttempt = if (attempts > 0L) failures.toDouble() / attempts else null,
+            ber = lastBer,
+            bitErrors = lastBitErrors,
+            bitsCompared = lastBitsCompared,
+            skewMs = skewNs / 1_000_000.0,
+            rowNs = rowNs,
+            lockScore = lockedScore,
+            lastFailure = lastDecodeFailure
+        )
     }
 
     /**
