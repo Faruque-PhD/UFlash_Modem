@@ -30,8 +30,12 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
     }
 
     @SuppressLint("MissingPermission")
-    fun transmit(bits: List<Int>, bitPeriodMs: Long, modulation: String, onProgress: (Int, Int) -> Unit): Long {
-        cancel = false
+    fun transmit(
+        bits: List<Int>, bitPeriodMs: Long, modulation: String,
+        onProgress: (Int, Int) -> Unit,
+        resetCancel: Boolean = true
+    ): Long {
+        if (resetCancel) cancel = false
         val id = flashCameraId() ?: run { log("No back camera with flash found"); return 0L }
         running = true
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)

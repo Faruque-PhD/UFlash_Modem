@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var etExp: EditText
     private lateinit var etIso: EditText
     private lateinit var etFps: EditText
+    private lateinit var etRepeat: EditText
     private lateinit var spPayloadMode: Spinner
     private lateinit var spFec: Spinner
     private lateinit var spMod: Spinner
@@ -123,6 +124,7 @@ class MainActivity : Activity() {
         val rowGen = LinearLayout(this)
         rowGen.addView(button("Generate 768-bit") { etPayload.setText(Prbs.bits(768).joinToString("")) }, weight())
         rowGen.addView(button("RS 180bps target") { applyRollingPreset() }, weight())
+        rowGen.addView(button("2sym/frame 10ms") { applyGapAware2SymPreset() }, weight())
         rowGen.addView(button("Clear log view") {
             synchronized(logBuf) { logBuf.clear() }
             logView.text = ""
@@ -138,6 +140,8 @@ class MainActivity : Activity() {
 
         etBitMs = edit("6", "ms per LED slot")
         root.addView(label("LED slot (ms) - RS target = 2ms + 1/2 FEC (~192 payload bps); 6ms fallback = ~64 payload bps. Neither decoded in HW tests.")); root.addView(etBitMs)
+        etRepeat = edit("1", "TX repeat count")
+        root.addView(label("TX repeats (gap-aware experiment: repeat same frame N times with 500ms dark gap):")); root.addView(etRepeat)
         val rowTx = LinearLayout(this)
         rowTx.addView(button("TX: Send embedding") { send() }, weight())
         rowTx.addView(button("Stop TX") { tx.cancel = true }, weight())
@@ -195,6 +199,25 @@ class MainActivity : Activity() {
         log("RS-OOK 180bps target preset: 2ms slots, 1/2 FEC, ~192 payload bps (no verified HW decode)")
     }
 
+    private fun applyGapAware2SymPreset() {
+        // Gap-aware 2-symbols-per-frame experiment (A34 30fps rolling shutter).
+        // Readout window = 20.57ms, dead gap = 12.76ms per 33.33ms frame.
+        // 10ms slot => 2 slots fit inside the 20.57ms visible window (20ms), 3rd falls in gap.
+        // This gives ~2 visible symbols/frame (60 symbols/s raw) with ~26-38% structural erasures
+        // from the frame dead gap. TX repeats the frame so some copies may align better.
+        // NOT a verified decodable mode; use to measure erasure/BER/PER/SNR.
+        spFec.setSelection(0)          // 1/2 rate (more tolerant of erasures)
+        spMod.setSelection(0)          // RS-OOK
+        etBitMs.setText("10")
+        etExp.setText("300")
+        etIso.setText("400")
+        etFps.setText("30")
+        etRepeat.setText("5")
+        log("2SYM/FRAME gap-aware preset: RS-OOK, 10ms slot, 1/2 FEC, 30fps, repeat=5. " +
+            "Target 2 visible slots per 20.57ms readout window (12.76ms dead gap/frame). " +
+            "Experimental - expect erasures; measure BER/PER/SNR.")
+    }
+
     private fun payloadBits(): List<Int> {
         return when (spPayloadMode.selectedItemPosition) {
             0 -> Prbs.bits(768)
@@ -226,19 +249,34 @@ class MainActivity : Activity() {
         lastSent = payload
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
+        val repeats = (etRepeat.text.toString().toIntOrNull() ?: 1).coerceIn(1, 100)
         val frame = UflashLink.buildFrame(payload, punc, mod == UflashRx.MOD_ROLLING)
         // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
         val onAirMs = if (mod == "4-PPM") frame.size * 2L * bitPeriod else frame.size * bitPeriod
         val slotBps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
         val payloadBps = if (onAirMs > 0L) payload.size * 1000.0 / onAirMs else 0.0
-        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s " +
-            "@ ${slotBps.toInt()} slots/s, ${payloadBps.toInt()} payload bps, " +
-            "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod")
+        val gapMs = 500L
+        val totalMs = onAirMs * repeats + gapMs * (repeats - 1).coerceAtLeast(0)
+        log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s/frame " +
+            "@ ${slotBps.toInt()} slots/s, ${payloadBps.toInt()} payload bps/frame, " +
+            "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod, repeats=$repeats, " +
+            "interFrameGapMs=$gapMs, estTotal=${totalMs / 1000.0}s")
         Thread {
-            val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
-                runOnUiThread { progress.progress = (100 * done / maxOf(1, total)).toInt() }
-            })
-            log("TX done in ${ms}ms")
+            tx.cancel = false
+            var totalSentMs = 0L
+            for (r in 1..repeats) {
+                if (tx.cancel) break
+                log("TX_REPEAT start $r/$repeats")
+                val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
+                    runOnUiThread { progress.progress = (100 * ((r - 1) * total + done) / maxOf(1, total * repeats)).toInt() }
+                }, resetCancel = false)
+                totalSentMs += ms
+                log("TX_REPEAT done $r/$repeats in ${ms}ms")
+                if (r < repeats && !tx.cancel) {
+                    try { Thread.sleep(gapMs) } catch (_: InterruptedException) {}
+                }
+            }
+            log("TX done repeats=$repeats totalMs=$totalSentMs")
         }.start()
     }
 
