@@ -52,6 +52,13 @@ class UflashRx(
     companion object {
         /** Paper-style rolling-shutter OOK: one LED ON/OFF slot per 1/bitPeriod second. */
         const val MOD_ROLLING = "RS-OOK"
+        /**
+         * Experimental gap-aware variant: 2 data slots per 33.33ms camera-frame cycle, then an
+         * idle gap (no data). Logical slot k maps to cycle=floor(k/2), pos=k%2:
+         *   t = cycle * framePeriodNs + pos * bitPeriodNs
+         * This keeps data inside the 20.57ms readout window when TX/RX frame phase aligns.
+         */
+        const val MOD_ROLLING_GAP2 = "RS-GAP2"
 
         /** This A34 sensor exposes image rows in the reverse of readout order. */
         const val RS_ROWS_REVERSED = false
@@ -169,7 +176,7 @@ class UflashRx(
         active = true
         puncturing = punct
         modulation = modulationArg
-        rollingShutter = modulationArg == MOD_ROLLING
+        rollingShutter = modulationArg == MOD_ROLLING || modulationArg == MOD_ROLLING_GAP2
         referenceBits = referencePayload.toList()
         expectedBits = if (rollingShutter) {
             if (referenceBits.isNotEmpty()) referenceBits.size else expectedPayloadBits
@@ -567,6 +574,44 @@ class UflashRx(
     }
 
     /**
+     * GAP2 mode: store fine-grained row-chunk samples (not uniform slot bins) so logical GAP2
+     * slot windows can be queried at arbitrary phases. Each chunk is ~2ms worth of rows.
+     */
+    private fun addRollingSamplesGap2(prof: FloatArray, height: Int, rowNs: Double, frameStart: Long) {
+        val floor = prof.minOrNull() ?: 0f
+        val peak = prof.maxOrNull() ?: 0f
+        val span = peak - floor
+        val warmCut = floor + 0.15 * span
+        val chunkMs = 2.0
+        val rowsPerChunk = maxOf(4, (chunkMs * 1_000_000.0 / rowNs).toInt())
+        var r0 = 0
+        var added = 0
+        while (r0 < height) {
+            val r1 = minOf(height, r0 + rowsPerChunk)
+            var best = prof[r0]
+            var warm = 0
+            var r = r0
+            while (r < r1) {
+                if (prof[r] > best) best = prof[r]
+                if (prof[r] >= warmCut) warm++
+                r++
+            }
+            val centerRow = (r0 + r1) / 2.0
+            val t = frameStart + (centerRow * rowNs).toLong()
+            rowSamples.add(RowSample(t, best.toInt(), warm, r1 - r0))
+            added++
+            r0 = r1
+        }
+        if (++rollingFrames % 30 == 0) {
+            diagnostic("RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
+                "rowNs=${rowNs}ns chunks=$added total=${rowSamples.size} " +
+                "lo=${floor.toInt()} hi=${peak.toInt()} " +
+                "thr=${threshold.toInt()} swing=${swing.toInt()} " +
+                "snr=${"%.1f".format(snrDbEst)}dB noise=${"%.1f".format(noiseSigma)}")
+        }
+    }
+
+    /**
      * Convert one rolling-shutter frame into one soft observation per LED slot.
      *
      * Sensor row y was exposed at `frameStart + y * rowNs`, where rowNs comes from
@@ -579,6 +624,10 @@ class UflashRx(
         if (rowNs <= 0.0 || bitPeriodNs <= 0L || height <= 0) return
         if (epochNs < 0) epochNs = ts
         val frameStart = ts - epochNs
+        if (isGap2()) {
+            addRollingSamplesGap2(prof, height, rowNs, frameStart)
+            return
+        }
         val frameEnd = frameStart + (height * rowNs).toLong()
         val bp = bitPeriodNs
 
@@ -666,10 +715,63 @@ class UflashRx(
         return sqrt(variance)
     }
 
+    // Paper Eq.18-21: sliding-window adaptive threshold tau = mu + omega*sigma.
+    // omega is configurable (paper picks optimal omega from Gaussian model; not published).
+    @Volatile var omega: Double = 0.5
+    @Volatile var channelWeights: DoubleArray = doubleArrayOf(0.299, 0.587, 0.114) // R,G,B
+
+    data class SlidingThreshold(val mu: Double, val sigma: Double, val tau: Double)
+
+    fun slidingThreshold(values: DoubleArray, window: Int = 15, omegaLocal: Double = omega): DoubleArray {
+        val n = values.size
+        val out = DoubleArray(n)
+        val w = window.coerceAtLeast(3).let { if (it % 2 == 0) it + 1 else it }
+        val half = w / 2
+        for (i in 0 until n) {
+            var sum = 0.0; var sumSq = 0.0; var count = 0
+            val lo = maxOf(0, i - half); val hi = minOf(n - 1, i + half)
+            for (j in lo..hi) { sum += values[j]; sumSq += values[j] * values[j]; count++ }
+            val mu = sum / maxOf(1, count)
+            val sigma = kotlin.math.sqrt(maxOf(0.0, sumSq / maxOf(1, count) - mu * mu))
+            out[i] = mu + omegaLocal * sigma
+        }
+        return out
+    }
+
+    fun softFromChannels(r: Int, g: Int, b: Int, thr: Double, sw: Double): Int {
+        val y = channelWeights[0] * r + channelWeights[1] * g + channelWeights[2] * b
+        return softFromLuma(y.toInt(), thr, sw)
+    }
+
     private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
         if (sw <= 0.0) return 0
         val v = ((luma - thr) / (sw / 2.0) * 110.0).toInt()
         return max(-127, min(127, v))
+    }
+
+    private fun isGap2() = modulation == MOD_ROLLING_GAP2
+    private fun framePeriodNs(): Long = if (fpsNs > 0L) fpsNs else 33_333_333L
+    /** Logical slot -> physical start time. GAP2 packs 2 data slots per camera frame period. */
+    private fun slotStartNs(t0: Long, k: Int, bp: Long): Long {
+        if (!isGap2()) return t0 + k.toLong() * bp
+        val cycle = k / 2
+        val pos = k % 2
+        return t0 + cycle.toLong() * framePeriodNs() + pos.toLong() * bp
+    }
+    private fun slotEndNs(t0: Long, k: Int, bp: Long): Long = slotStartNs(t0, k, bp) + bp
+    /** Physical span covering `count` logical slots. */
+    private fun logicalSpanNs(count: Int, bp: Long): Long {
+        if (count <= 0) return 0L
+        if (!isGap2()) return count.toLong() * bp
+        val last = count - 1
+        return (last / 2).toLong() * framePeriodNs() + (last % 2).toLong() * bp + bp
+    }
+    private fun maxLogicalBits(t0: Long, lastT: Long, bp: Long): Int {
+        if (lastT <= t0) return 0
+        if (!isGap2()) return ((lastT - t0) / bp).toInt() + 1
+        val span = lastT - t0
+        val cycles = (span / framePeriodNs()).toInt()
+        return ((cycles + 2) * 2).coerceAtLeast(0)
     }
 
     /** One soft RS-OOK observation from a slot sample; ambiguous partial stripes become erasures. */
@@ -693,14 +795,22 @@ class UflashRx(
             if (samples[mid].t < start) lo = mid + 1 else hi = mid
         }
         if (lo >= samples.size || samples[lo].t >= end) return 0
-        val smp = samples[lo]
-        val v = if (rollingShutter) softOfRsSample(smp) else softFromLuma(smp.luma, thr, sw)
-        // A 33 ms camera strip drifts across 30 ms slots. When it lands within a few ms of a
-        // boundary, timestamp jitter can assign it to the neighbouring (possibly opposite) bit.
-        // Attenuate rather than hard-decide those samples; RLL/Viterbi handle soft erasures well.
+        // Aggregate all samples that fall within the slot window (GAP2 uses fine row chunks).
+        var sum = 0.0
+        var weight = 0.0
+        var i = lo
         val edge = minOf(periodNs / 10, 3_000_000L)
-        val dist = minOf(samples[lo].t - start, end - samples[lo].t)
-        return if (dist < edge) (v * dist.toDouble() / edge).toInt() else v
+        while (i < samples.size && samples[i].t < end) {
+            val smp = samples[i]
+            val v = if (rollingShutter) softOfRsSample(smp) else softFromLuma(smp.luma, thr, sw)
+            val dist = minOf(smp.t - start, end - smp.t)
+            val w = if (dist < edge) dist.toDouble() / edge else 1.0
+            sum += v * w
+            weight += w
+            i++
+        }
+        if (weight <= 0.0) return 0
+        return max(-127, min(127, (sum / weight).toInt()))
     }
 
     /**
@@ -720,25 +830,43 @@ class UflashRx(
         }
 
         val markerBits = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS
-        val needNs = markerBits.toLong() * bp
+        val needNs = if (!isGap2()) markerBits.toLong() * bp
+            else logicalSpanNs(markerBits, bp)
         val lastT = samples.last().t
         val firstT = samples.first().t
 
+        fun logicalIndex(dt: Long): Int {
+            if (dt < 0) return -1
+            if (!isGap2()) return (dt / bp).toInt()
+            val fp = framePeriodNs()
+            val cycle = (dt / fp).toInt()
+            val pos = dt % fp
+            return when {
+                pos < bp -> cycle * 2
+                pos < 2 * bp -> cycle * 2 + 1
+                else -> -1 // idle gap
+            }
+        }
+
         fun expectedAt(t: Long): Int {
             if (t < 0) return 0
-            val k = (t / bp).toInt()
+            val k = logicalIndex(t)
+            if (k < 0) return 0
             // The alternating preamble alone is too short at 6 ms/slot: sparse rolling-shutter
             // samples create several equally good peaks. The following 8 HIGH START bits are
             // also known, so include them and ignore only the unknown payload.
             return when {
-                k < UflashFrame.PREAMBLE_BITS -> if (k % 2 == 0) 1 else -1
+                k < UflashFrame.PREAMBLE_BITS -> {
+                    if (isGap2()) (if (UflashFrame.PREAMBLE_GAP2[k] == 1) 1 else -1)
+                    else (if (k % 2 == 0) 1 else -1)
+                }
                 k < UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS -> 1
                 else -> 0
             }
         }
 
         fun slotValue(t0: Long, k: Int): Int =
-            softForSlot(samples, t0 + k.toLong() * bp, t0 + (k + 1L) * bp, thr, sw)
+            softForSlot(samples, slotStartNs(t0, k, bp), slotEndNs(t0, k, bp), thr, sw)
 
         fun scoreAt(t0: Long): Int {
             // Correlate against the known preamble waveform at each camera sample's own
@@ -796,12 +924,46 @@ class UflashRx(
             }
             peaks.sortByDescending { it.first }
             diagnostic("preamble search best=$bestScore t=$bestT span=${(lastT - firstT) / 1_000_000}ms")
-            // About needNs/33ms frames carry the preamble; require roughly half of the
-            // maximum possible correlation before accepting a lock.
             if (bestScore < 600) return
-            lockedT = bestT
-            lockedScore = bestScore
-            diagnostic("preamble lock t=$bestT score=$bestScore")
+            var chosenT = bestT
+            var chosenScore = bestScore
+            if (isGap2()) {
+                // No-sync phase selection: TX rotates phase across repeats. Accept only a phase
+                // where BOTH slots match the known GAP2 preamble and START is visible.
+                fun phaseQuality(t0: Long): Int {
+                    var q = 0
+                    for (k in 0 until UflashFrame.PREAMBLE_BITS) {
+                        val want = if (UflashFrame.PREAMBLE_GAP2[k] == 1) 1 else -1
+                        q += if (want > 0) slotValue(t0, k) else -slotValue(t0, k)
+                    }
+                    for (k in UflashFrame.PREAMBLE_BITS until UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS) q += slotValue(t0, k)
+                    return q
+                }
+                fun pos1Alive(t0: Long): Int {
+                    var on = 0
+                    for (k in listOf(3, 7, 11, 15, 17, 19, 21, 23)) if (slotValue(t0, k) > 20) on++
+                    return on
+                }
+                val bestQ = phaseQuality(bestT); val bestP1 = pos1Alive(bestT)
+                diagnostic("GAP2 phase bestQ=$bestQ pos1Alive=$bestP1/8 at bestT")
+                var altT = bestT; var altScore = bestScore; var altQ = bestQ; var altP1 = bestP1
+                fun consider(t0: Long, sc: Int) {
+                    val p1 = pos1Alive(t0); val q = phaseQuality(t0)
+                    val better = (p1 > altP1 + 1) || (p1 == altP1 && q > altQ + 40) ||
+                        (kotlin.math.abs(p1 - altP1) <= 1 && kotlin.math.abs(q - altQ) <= 40 && sc > altScore)
+                    if (better) { altT = t0; altScore = sc; altQ = q; altP1 = p1 }
+                }
+                for (cand in peaks.take(20)) consider(cand.second, cand.first)
+                var tt = maxOf(firstT, bestT - 3 * bp)
+                val endScan = minOf(lastT - needNs, bestT + 3 * bp)
+                while (tt <= endScan) { consider(tt, scoreAt(tt)); tt += 250_000L }
+                diagnostic("GAP2 phase chosen t=$altT score=$altScore q=$altQ pos1Alive=$altP1/8")
+                if (altP1 < 4) { diagnostic("GAP2 phase rejected: pos1 not visible (wrong frame phase)"); return }
+                chosenT = altT; chosenScore = altScore
+            }
+            lockedT = chosenT
+            lockedScore = chosenScore
+            diagnostic("preamble lock t=$chosenT score=$chosenScore")
         }
 
         var t0 = lockedT
@@ -812,7 +974,7 @@ class UflashRx(
         }
         if (lastT < t0 + needNs) return
 
-        val maxBits = minOf(2500, ((lastT - t0) / bp).toInt() + 1)
+        val maxBits = minOf(2500, maxLogicalBits(t0, lastT, bp))
         if (maxBits < 40) return
         val soft = ArrayList<Int>(maxBits)
         for (k in 0 until maxBits) soft.add(slotValue(t0, k))
@@ -822,6 +984,10 @@ class UflashRx(
         lastErasures = erasures
         diagnostic("tryDecode span=${(lastT - firstT) / 1_000_000}ms " +
             "lockAt=${(t0 - firstT) / 1_000_000}ms maxBits=$maxBits erasures=$erasures")
+        if (decodeAttempts < 2) {
+            val preview = soft.take(48).joinToString(",")
+            diagnostic("soft preview[0..47]=[$preview]")
+        }
 
         // Variable-length experiment: read LEN from the frame instead of assuming 980 bits.
         // START comes from the preamble lock: the first START bit is often edge-attenuated
@@ -910,6 +1076,24 @@ class UflashRx(
             decodeFailures++
             lastDecodeFailure = UflashLink.lastFailure
             diagnostic("parse fail: $lastDecodeFailure")
+            // Repeated-packet mode: if we are stuck on one bad lock or buffer is saturated,
+            // reset so the next repeated frame can be acquired independently.
+            val erasureRate = if (softBuf.isNotEmpty()) lastErasures.toDouble() / softBuf.size else 1.0
+            val shouldReset = softBuf.size >= 2500 ||
+                (decodeAttempts >= 2 && erasureRate > 0.40) ||
+                (decodeAttempts >= 3 && erasureRate > 0.15) ||
+                (decodeAttempts >= 8) // wrong phase / bad lock: let next repeated TX phase try
+            if (shouldReset) {
+                diagnostic("RX reset after failed decode (attempts=$decodeAttempts erasureRate=${"%.3f".format(erasureRate)} softBits=${softBuf.size})")
+                decodeAttempts = 0L
+                cameraHandler.post {
+                    rowSamples.clear()
+                    softBuf.clear()
+                    epochNs = frameTs
+                    lockedT = -1L
+                    lockedScore = 0
+                }
+            }
         }
     }
 

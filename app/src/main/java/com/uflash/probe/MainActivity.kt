@@ -85,7 +85,8 @@ class MainActivity : Activity() {
     private val bitPeriod get() = (etBitMs.text.toString().toLongOrNull() ?: 2L).coerceIn(1L, 200L)
     private val modulation get() = when (spMod.selectedItemPosition) {
         0 -> UflashRx.MOD_ROLLING
-        1 -> "OOK"
+        1 -> UflashRx.MOD_ROLLING_GAP2
+        2 -> "OOK"
         else -> "4-PPM"
     }
 
@@ -133,7 +134,7 @@ class MainActivity : Activity() {
         root.addView(rowGen)
 
         spFec = spinner(fecOptions); spFec.setSelection(0)
-        spMod = spinner(listOf("RS-OOK (target)", "OOK (legacy)", "4-PPM (legacy)"))
+        spMod = spinner(listOf("RS-OOK (target)", "RS-GAP2 (2sym/frame gap-skip)", "OOK (legacy)", "4-PPM (legacy)"))
         val rowCfg = LinearLayout(this)
         rowCfg.addView(spFec, weight()); rowCfg.addView(spMod, weight())
         root.addView(label("FEC / modulation:")); root.addView(rowCfg)
@@ -207,15 +208,17 @@ class MainActivity : Activity() {
         // from the frame dead gap. TX repeats the frame so some copies may align better.
         // NOT a verified decodable mode; use to measure erasure/BER/PER/SNR.
         spFec.setSelection(0)          // 1/2 rate (more tolerant of erasures)
-        spMod.setSelection(0)          // RS-OOK
-        etBitMs.setText("10")
+        spMod.setSelection(1)          // RS-GAP2
+        etBitMs.setText("7")
         etExp.setText("300")
         etIso.setText("400")
         etFps.setText("30")
-        etRepeat.setText("5")
-        log("2SYM/FRAME gap-aware preset: RS-OOK, 10ms slot, 1/2 FEC, 30fps, repeat=5. " +
-            "Target 2 visible slots per 20.57ms readout window (12.76ms dead gap/frame). " +
-            "Experimental - expect erasures; measure BER/PER/SNR.")
+        etRepeat.setText("8")
+        spPayloadMode.setSelection(1)  // Text message
+        etPayload.setText("SOS")
+        log("2SYM/FRAME GAP2 preset: RS-GAP2, 7ms slot, 1/2 FEC, 30fps, repeat=8, SOS text. " +
+            "Cycle=2 data slots (14ms) + 19.33ms idle gap per 33.33ms frame. " +
+            "Experimental - short repeated packets; measure BER/PER/SNR/erasures.")
     }
 
     private fun payloadBits(): List<Int> {
@@ -250,9 +253,18 @@ class MainActivity : Activity() {
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
         val repeats = (etRepeat.text.toString().toIntOrNull() ?: 1).coerceIn(1, 100)
-        val frame = UflashLink.buildFrame(payload, punc, mod == UflashRx.MOD_ROLLING)
+        val frame = UflashLink.buildFrame(payload, punc,
+            mod == UflashRx.MOD_ROLLING || mod == UflashRx.MOD_ROLLING_GAP2,
+            mod == UflashRx.MOD_ROLLING_GAP2)
         // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
-        val onAirMs = if (mod == "4-PPM") frame.size * 2L * bitPeriod else frame.size * bitPeriod
+        val onAirMs = when (mod) {
+            "4-PPM" -> frame.size * 2L * bitPeriod
+            UflashRx.MOD_ROLLING_GAP2 -> {
+                val n = frame.size
+                if (n <= 0) 0L else ((n - 1) / 2L) * 33L + ((n - 1) % 2L) * bitPeriod + bitPeriod
+            }
+            else -> frame.size * bitPeriod
+        }
         val slotBps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
         val payloadBps = if (onAirMs > 0L) payload.size * 1000.0 / onAirMs else 0.0
         val gapMs = 500L
@@ -264,12 +276,19 @@ class MainActivity : Activity() {
         Thread {
             tx.cancel = false
             var totalSentMs = 0L
+            val framePeriodNs = 33_333_333L
             for (r in 1..repeats) {
                 if (tx.cancel) break
-                log("TX_REPEAT start $r/$repeats")
+                // For GAP2 no-sync mode: rotate cycle phase across repeats so one repeat aligns
+                // the 2 data slots with the 20.57ms RX readout window.
+                val phaseOffsetNs = if (mod == UflashRx.MOD_ROLLING_GAP2) {
+                    val phases = 3
+                    ((r - 1) % phases).toLong() * (framePeriodNs / phases)
+                } else 0L
+                log("TX_REPEAT start $r/$repeats" + if (mod == UflashRx.MOD_ROLLING_GAP2) " phase=${phaseOffsetNs/1_000_000}ms" else "")
                 val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
                     runOnUiThread { progress.progress = (100 * ((r - 1) * total + done) / maxOf(1, total * repeats)).toInt() }
-                }, resetCancel = false)
+                }, resetCancel = false, framePeriodNs = framePeriodNs, phaseOffsetNs = phaseOffsetNs)
                 totalSentMs += ms
                 log("TX_REPEAT done $r/$repeats in ${ms}ms")
                 if (r < repeats && !tx.cancel) {

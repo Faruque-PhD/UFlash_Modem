@@ -33,13 +33,16 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
     fun transmit(
         bits: List<Int>, bitPeriodMs: Long, modulation: String,
         onProgress: (Int, Int) -> Unit,
-        resetCancel: Boolean = true
+        resetCancel: Boolean = true,
+        framePeriodNs: Long = 33_333_333L,
+        phaseOffsetNs: Long = 0L
     ): Long {
         if (resetCancel) cancel = false
         val id = flashCameraId() ?: run { log("No back camera with flash found"); return 0L }
         running = true
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
 
+        val gap2 = modulation == "RS-GAP2"
         // Build the ON/OFF slot stream the torch will actually follow.
         // OOK: one slot per bit. 4-PPM experiment: two bits -> one of four sub-slots, each
         // sub-slot is one full bit period so a 30 fps camera sees every sub-slot. This halves
@@ -61,16 +64,28 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
             slots = bits
         }
 
+        fun slotTimeNs(i: Int): Long {
+            if (!gap2) return i.toLong() * slotMs * 1_000_000L
+            val cycle = i / 2
+            val pos = i % 2
+            val t = cycle.toLong() * framePeriodNs + phaseOffsetNs + pos.toLong() * slotMs * 1_000_000L
+            // Keep non-negative; phaseOffset can be used to rotate alignment across repeats.
+            return if (t >= 0L) t else 0L
+        }
+
         val startNs = System.nanoTime() + 100_000_000L
-        val totalMs = slots.size * slotMs
-        log("TX: ${slots.size} slots @ ${slotMs}ms/slot, est ${totalMs}ms (${modulation})")
+        val totalMs = if (gap2) {
+            (logicalSpanNs(slots.size, slotMs * 1_000_000L, framePeriodNs) / 1_000_000L)
+        } else slots.size * slotMs
+        val gapMs = if (gap2) (framePeriodNs / 1_000_000L - 2 * slotMs) else 0L
+        log("TX: ${slots.size} slots @ ${slotMs}ms/slot, est ${totalMs}ms (${modulation}" +
+            (if (gap2) ", gap2 cycle=${2 * slotMs + gapMs}ms gap=${gapMs}ms phase=${phaseOffsetNs/1_000_000}ms" else "") + ")")
 
         var lastState = false
         fun setTorch(on: Boolean) {
-            if (on != lastState) {
-                try { cm.setTorchMode(id, on) } catch (e: Exception) { log("torch error: ${e.message}") }
-                lastState = on
-            }
+            // Always issue the command; dedup can hide missed/stale torch state across calls.
+            try { cm.setTorchMode(id, on) } catch (e: Exception) { log("torch error: ${e.message}") }
+            lastState = on
         }
         fun sleepUntil(t: Long) {
             while (true) {
@@ -83,9 +98,21 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
         try {
             for (i in slots.indices) {
                 if (cancel) break
-                sleepUntil(startNs + i * slotMs * 1_000_000L)
+                sleepUntil(startNs + slotTimeNs(i))
                 setTorch(slots[i] == 1)
+                // In GAP2 the 2nd slot of each cycle is followed by an idle gap; force OFF so the
+                // gap is truly dark (otherwise the previous slot value leaks into the gap).
+                if (gap2 && (i % 2 == 1)) {
+                    sleepUntil(startNs + slotTimeNs(i) + slotMs * 1_000_000L)
+                    setTorch(false)
+                }
                 if (i % 16 == 0) onProgress(i, slots.size)
+            }
+            // Hold last slot duration then turn off (so last symbol has full width).
+            if (!cancel && slots.isNotEmpty()) {
+                val lastEnd = startNs + slotTimeNs(slots.size - 1) + slotMs * 1_000_000L
+                sleepUntil(lastEnd)
+                setTorch(false)
             }
         } finally {
             running = false
@@ -94,5 +121,11 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
         }
         onProgress(slots.size, slots.size)
         return (System.nanoTime() - startNs) / 1_000_000L
+    }
+
+    private fun logicalSpanNs(count: Int, slotNs: Long, framePeriodNs: Long): Long {
+        if (count <= 0) return 0L
+        val last = count - 1
+        return (last / 2).toLong() * framePeriodNs + (last % 2).toLong() * slotNs + slotNs
     }
 }

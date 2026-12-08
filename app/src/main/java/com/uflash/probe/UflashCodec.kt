@@ -22,8 +22,48 @@ object UflashFrame {
     const val CRC_BITS = 16
     const val STOP_BITS = 8       // LOW marker; 4B5B guarantees <= 3 consecutive zeros in data
     val PREAMBLE: IntArray = IntArray(PREAMBLE_BITS) { if (it % 2 == 0) 1 else 0 }
+    // GAP2-friendly preamble: pos0 always ON, pos1 alternates ON/OFF so lock can distinguish
+    // a real pos1 slot from the camera dead gap (where pos1 would always read dark).
+    // Pattern per 2-bit cycle (pos0,pos1): (1,1),(1,0),(1,1),(1,0),(1,1),(1,0),(1,1),(1,0)
+    val PREAMBLE_GAP2: IntArray = IntArray(PREAMBLE_BITS) { i -> if (i % 4 == 1) 0 else 1 }
+
     val START: IntArray = IntArray(START_BITS) { 1 }
     val STOP: IntArray = IntArray(STOP_BITS) { 0 }
+}
+
+// ------------------------------------------------------------------------------------------------
+// RLL interface + adaptive selection (paper Sec. 4.5/4.6 style).
+// Paper states: d=f(I_amb), k=g(I_amb) (functions/table not specified). We implement a
+// configurable mapping and keep fixed 4B5B as the proven default.
+// ------------------------------------------------------------------------------------------------
+data class RllParams(val d: Int = 0, val k: Int = 4, val name: String = "4B5B")
+
+interface RllCodec {
+    val params: RllParams
+    fun encode(bits: List<Int>): List<Int>
+    fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>>
+}
+
+object AdaptiveRll {
+    /**
+     * Paper: d=f(I_amb), k=g(I_amb). Exact functions are not published.
+     * Default mapping (configurable): brighter ambient -> allow tighter runs (smaller k)
+     * because contrast is lower; dark ambient -> allow wider runs.
+     */
+    fun paramsForAmbientLux(iAmbLux: Double): RllParams = when {
+        iAmbLux >= 500.0 -> RllParams(d = 0, k = 3, name = "RLL-amb-high")
+        iAmbLux >= 100.0 -> RllParams(d = 0, k = 4, name = "RLL-amb-mid")
+        else -> RllParams(d = 0, k = 5, name = "RLL-amb-low")
+    }
+
+    /** Returns the concrete codec. Only 4B5B is implemented/verified; others fall back to 4B5B. */
+    fun forAmbientLux(iAmbLux: Double): RllCodec = Rll4b5bCodec
+}
+
+object Rll4b5bCodec : RllCodec {
+    override val params: RllParams = RllParams(0, 4, "4B5B")
+    override fun encode(bits: List<Int>): List<Int> = Rll4b5b.encode(bits)
+    override fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>> = Rll4b5b.decodeSoft(soft)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -159,6 +199,55 @@ object Rll4b5b {
 // ------------------------------------------------------------------------------------------------
 // Convolutional code K=3, rate 1/2, generators g1=7 (111), g2=5 (101), with puncturing.
 // ------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------
+// 4-PPM mapping (paper Sec. 4.6 / Eq.16-17 style).
+// Nominal slot centers are 0,50,100,150 ns (paper); actual Android flashlight timing is ms-scale.
+// β_i = (t̂_i + t̂_{i+1})/2 gives slot boundaries when per-color delays are known.
+// ------------------------------------------------------------------------------------------------
+object Ppm4 {
+    const val SLOTS = 4
+    data class SlotBoundary(val b01Ns: Double, val b12Ns: Double, val b23Ns: Double)
+    /** Paper Eq.17: β_i = (t̂_i + t̂_{i+1}) / 2. */
+    fun boundariesNs(tHatNs: DoubleArray): SlotBoundary {
+        require(tHatNs.size == 4)
+        return SlotBoundary((tHatNs[0]+tHatNs[1])/2.0,(tHatNs[1]+tHatNs[2])/2.0,(tHatNs[2]+tHatNs[3])/2.0)
+    }
+    fun mapBitsToSlots(bits: List<Int>): List<Int> {
+        val out = ArrayList<Int>((bits.size + 1) / 2)
+        var i = 0
+        while (i < bits.size) {
+            val sym = ((bits[i] and 1) shl 1) or (if (i + 1 < bits.size) bits[i + 1] and 1 else 0)
+            out.add(sym and 3); i += 2
+        }
+        return out
+    }
+    fun demapSlotsToBits(slots: List<Int>): List<Int> {
+        val out = ArrayList<Int>(slots.size * 2)
+        for (s in slots) { out.add((s shr 1) and 1); out.add(s and 1) }
+        return out
+    }
+    /** Soft demap from 4 slot confidences (higher = more likely ON). Returns 2 soft bits [-127..127]. */
+    fun softDemap(slotScores: IntArray): IntArray {
+        require(slotScores.size == 4)
+        val b0 = (maxOf(slotScores[2], slotScores[3]) - maxOf(slotScores[0], slotScores[1])).coerceIn(-127, 127)
+        val b1 = (maxOf(slotScores[1], slotScores[3]) - maxOf(slotScores[0], slotScores[2])).coerceIn(-127, 127)
+        return intArrayOf(b0, b1)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Burst-aware Viterbi metric helper (paper Eq.25-27 style, configurable; paper omits exact formula).
+// ------------------------------------------------------------------------------------------------
+object BurstMetric {
+    fun weightsFromBurstStats(burstProbability: Double, avgBurstLen: Double): Pair<Double, Double> {
+        val p = burstProbability.coerceIn(0.0, 0.99)
+        val l = avgBurstLen.coerceAtLeast(1.0)
+        val w2 = (1.0 / (1.0 + l)).coerceIn(0.1, 1.0)
+        val w1 = (1.0 - p * 0.5).coerceIn(0.2, 1.0)
+        return Pair(w1, w2)
+    }
+}
+
 class ConvCodec(private val puncture: IntArray) {
     init { require(puncture.isNotEmpty()) }
     private val kept get() = puncture.count { it != 0 }
@@ -338,7 +427,7 @@ object UflashLink {
     }
 
     /** Build the full on-air bit stream for one 980-bit (or any length) embedding. */
-    fun buildFrame(payload: List<Int>, puncturing: IntArray, interleaved: Boolean = false): List<Int> {
+    fun buildFrame(payload: List<Int>, puncturing: IntArray, interleaved: Boolean = false, gap2: Boolean = false): List<Int> {
         val conv = ConvCodec(puncturing).encode(payload)
         val len = payload.size
         val body = ArrayList<Int>(16 + conv.size + 16)
@@ -348,7 +437,7 @@ object UflashLink {
         val padded = padToMultipleOf4(body)
         val line = Rll4b5b.encode(padded)
         val frame = ArrayList<Int>()
-        frame.addAll(UflashFrame.PREAMBLE.asList())
+        frame.addAll((if (gap2) UflashFrame.PREAMBLE_GAP2 else UflashFrame.PREAMBLE).asList())
         frame.addAll(UflashFrame.START.asList())
         frame.addAll(if (interleaved) RsInterleaver.interleave(line) else line)
         frame.addAll(UflashFrame.STOP.asList())
