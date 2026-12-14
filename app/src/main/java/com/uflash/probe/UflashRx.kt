@@ -130,7 +130,8 @@ class UflashRx(
     private var epochNs = -1L
     private var softBuf = ArrayList<Int>()
     private data class RowSample(
-        val t: Long, var luma: Int, var warm: Int = 0, var rows: Int = 1
+        val t: Long, var luma: Int, var warm: Int = 0, var rows: Int = 1,
+        var r: Int = -1, var g: Int = -1, var b: Int = -1
     )
     private val rowSamples = ArrayList<RowSample>()
     @Volatile private var lockedT = -1L
@@ -139,6 +140,7 @@ class UflashRx(
     @Volatile private var decodeBusy = false
     private val lumaWindow = ArrayDeque<Int>()
     private var ambientOffset = 0.0
+    @Volatile var lastAmbientLux: Double = 0.0
     private var motionReject = 0
 
     @Volatile private var highSpeedActive = false
@@ -147,6 +149,7 @@ class UflashRx(
     private var previewW = 0
     private var previewH = 0
     private val hsTimestamps = ArrayDeque<Long>()
+    @Volatile private var rllCodec: RllCodec = Rll4b5bCodec
 
     private val sensorListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
@@ -157,6 +160,7 @@ class UflashRx(
                 }
                 Sensor.TYPE_LIGHT -> {
                     val lux = e.values[0].toDouble()
+                    lastAmbientLux = lux
                     ambientOffset = min(30.0, max(-30.0, (lux - 100.0) / 50.0))
                 }
             }
@@ -170,12 +174,15 @@ class UflashRx(
         bitPeriodMs: Long, punct: IntArray, modulationArg: String,
         expectedPayloadBits: Int = -1,
         referencePayload: List<Int> = emptyList(),
+        targetSize: Size? = null,
+        rll: RllCodec = Rll4b5bCodec,
         onDecodedFn: (List<Int>) -> Unit
     ) {
         stop()
         active = true
         puncturing = punct
         modulation = modulationArg
+        rllCodec = rll
         rollingShutter = modulationArg == MOD_ROLLING || modulationArg == MOD_ROLLING_GAP2
         referenceBits = referencePayload.toList()
         expectedBits = if (rollingShutter) {
@@ -229,9 +236,13 @@ class UflashRx(
                 d <= 0 || 1e9 / d >= fps - 0.5
             }
             val pool = if (ok.isNotEmpty()) ok else all
-            // 4K YUV reports a 20.6 ms skew too but only streams at ~15 fps on this HAL, so it
-            // worsens the duty cycle. 1280x720 is the largest size that actually runs at 30 fps.
-            size = pool.minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
+            size = if (targetSize != null && all.any { it.width == targetSize.width && it.height == targetSize.height }) {
+                targetSize
+            } else {
+                // 4K YUV reports a 20.6 ms skew too but only streams at ~15 fps on this HAL, so it
+                // worsens the duty cycle. 1280x720 is the largest size that actually runs at 30 fps.
+                pool.minByOrNull { abs(it.width * it.height - 1280 * 720).toDouble() }!!
+            }
         }
         val expRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -244,7 +255,9 @@ class UflashRx(
         val sizeLabel = if (highSpeedActive) "Camera1-preview" else "${size.width}x${size.height}"
         val modeLabel = if (rollingShutter) "RS-YUV" else if (highSpeedActive) "HS-NV21" else "YUV"
         log("RX camera $cameraId $sizeLabel fps=$fps mode=$modeLabel " +
-            "exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation focus=${focusV}d")
+            "exp=${expNs / 1000}us ISO=$isoV bit=${bitPeriodMs}ms mod=$modulation " +
+            "rll=${rllCodec.params.name} ambientLux=${"%.1f".format(lastAmbientLux)} focus=${focusV}d " +
+            "omega=$omega burst(alpha=${burstCfg.alpha},beta=${burstCfg.beta},win=${burstCfg.window},unrel=${burstCfg.unreliableAbs},en=${burstCfg.enabled}) ppmDispNs=${ppmDispersionNs.joinToString(",")}")
 
         val ht = HandlerThread("uflashrx").also { it.start() }
         thread = ht
@@ -409,7 +422,8 @@ class UflashRx(
     }
 
     private fun analyzeNv21(data: ByteArray, w: Int, h: Int, ts: Long, handler: Handler) {
-        analyzeProfile(rowProfile(java.nio.ByteBuffer.wrap(data), w, 1, w, h), ts, h, handler)
+        val y = rowProfile(java.nio.ByteBuffer.wrap(data), w, 1, w, h)
+        analyzeProfile(RgbProfile(y, y, y, y), ts, h, handler)
     }
 
     fun stop() {
@@ -442,15 +456,16 @@ class UflashRx(
     private var lastStatusMs = 0L
     private var lastDecodeTryMs = 0L
 
+    private data class RgbProfile(val y: FloatArray, val r: FloatArray, val g: FloatArray, val b: FloatArray)
+
     private fun analyze(img: Image, h: Handler) {
-        val plane = img.planes[0]
-        analyzeProfile(
-            rowProfile(plane.buffer, plane.rowStride, plane.pixelStride, img.width, img.height),
-            img.timestamp, img.height, h)
+        val prof = rgbRowProfile(img)
+        analyzeProfile(prof, img.timestamp, img.height, h)
     }
 
     /** Shared rolling-shutter analyser for YUV frames and GL/RGBA high-speed frames. */
-    private fun analyzeProfile(prof: FloatArray, ts: Long, height: Int, h: Handler) {
+    private fun analyzeProfile(rgb: RgbProfile, ts: Long, height: Int, h: Handler) {
+        val prof = rgb.y
         if (motionReject > 0) { motionReject--; return } // IMU gating: drop blurred frame
         if (lastFrameNs > 0) {
             val dt = (ts - lastFrameNs) / 1e6
@@ -468,7 +483,7 @@ class UflashRx(
         // Only calibrate from frames that actually contain the LED. A dark frame's max is
         // sensor noise (~17), and adapting to it would amplify that noise into a saturated
         // HIGH decision. Keep the last good LED-derived threshold for dark frames instead.
-        if (hi >= 60.0) {
+        if (hi >= 35.0 && frameSwing >= 20.0) {
             if (rollingShutter) {
                 // Peak luma is dominated by stripe edges. The fraction of rows in a slot that
                 // are warmer than 15% of the frame swing is a much cleaner ON/OFF measure;
@@ -504,7 +519,7 @@ class UflashRx(
             // ROI luma profile into LED slots using the measured sensor readout skew. At 30 fps
             // and ~20.6 ms skew a 2 ms slot yields ~10 samples/frame instead of one, which is
             // what makes a 180 bps-class raw stream possible on this hardware.
-            addRollingSamples(prof, ts, height)
+            addRollingSamples(rgb, ts, height)
         } else {
             // The LED spot covers ~58 adjacent rows, read out over only ~1.7 ms of the 20.6 ms
             // rolling-shutter skew. Those 58 rows are 58 measurements of the *same* instant, not
@@ -577,7 +592,8 @@ class UflashRx(
      * GAP2 mode: store fine-grained row-chunk samples (not uniform slot bins) so logical GAP2
      * slot windows can be queried at arbitrary phases. Each chunk is ~2ms worth of rows.
      */
-    private fun addRollingSamplesGap2(prof: FloatArray, height: Int, rowNs: Double, frameStart: Long) {
+    private fun addRollingSamplesGap2(rgb: RgbProfile, height: Int, rowNs: Double, frameStart: Long) {
+        val prof = rgb.y
         val floor = prof.minOrNull() ?: 0f
         val peak = prof.maxOrNull() ?: 0f
         val span = peak - floor
@@ -590,15 +606,19 @@ class UflashRx(
             val r1 = minOf(height, r0 + rowsPerChunk)
             var best = prof[r0]
             var warm = 0
+            var rSum = 0L; var gSum = 0L; var bSum = 0L
             var r = r0
             while (r < r1) {
                 if (prof[r] > best) best = prof[r]
                 if (prof[r] >= warmCut) warm++
+                rSum += rgb.r[r].toInt(); gSum += rgb.g[r].toInt(); bSum += rgb.b[r].toInt()
                 r++
             }
             val centerRow = (r0 + r1) / 2.0
             val t = frameStart + (centerRow * rowNs).toLong()
-            rowSamples.add(RowSample(t, best.toInt(), warm, r1 - r0))
+            val nRows = (r1 - r0).coerceAtLeast(1)
+            rowSamples.add(RowSample(t, best.toInt(), warm, nRows,
+                (rSum / nRows).toInt(), (gSum / nRows).toInt(), (bSum / nRows).toInt()))
             added++
             r0 = r1
         }
@@ -619,13 +639,14 @@ class UflashRx(
      * ROI profile into its LED slot and keep the brightest row in that slot: a bright LED blob
      * occupies only a few tens of rows, so a mean over the whole slot would dilute it.
      */
-    private fun addRollingSamples(prof: FloatArray, ts: Long, height: Int) {
+    private fun addRollingSamples(rgb: RgbProfile, ts: Long, height: Int) {
+        val prof = rgb.y
         val rowNs = if (skewNs > 0) skewNs.toDouble() / height else fpsNs.toDouble() / height
         if (rowNs <= 0.0 || bitPeriodNs <= 0L || height <= 0) return
         if (epochNs < 0) epochNs = ts
         val frameStart = ts - epochNs
         if (isGap2()) {
-            addRollingSamplesGap2(prof, height, rowNs, frameStart)
+            addRollingSamplesGap2(rgb, height, rowNs, frameStart)
             return
         }
         val frameEnd = frameStart + (height * rowNs).toLong()
@@ -638,6 +659,12 @@ class UflashRx(
         val span = peak - floor
         val warmCut = floor + 0.15 * span
         fun merge(dst: RowSample, src: RowSample) {
+            val totalRows = (dst.rows + src.rows).coerceAtLeast(1)
+            if (dst.r >= 0 && src.r >= 0) {
+                dst.r = ((dst.r * dst.rows + src.r * src.rows) / totalRows)
+                dst.g = ((dst.g * dst.rows + src.g * src.rows) / totalRows)
+                dst.b = ((dst.b * dst.rows + src.b * src.rows) / totalRows)
+            } else if (src.r >= 0) { dst.r = src.r; dst.g = src.g; dst.b = src.b }
             dst.luma = maxOf(dst.luma, src.luma)
             dst.warm += src.warm
             dst.rows += src.rows
@@ -657,13 +684,17 @@ class UflashRx(
             val r1 = b.coerceIn(r0 + 1, height)
             var best = prof[r0]
             var warm = 0
+            var rSum = 0L; var gSum = 0L; var bSum = 0L
             var r = r0
             while (r < r1) {
                 if (prof[r] > best) best = prof[r]
                 if (prof[r] >= warmCut) warm++
+                rSum += rgb.r[r].toInt(); gSum += rgb.g[r].toInt(); bSum += rgb.b[r].toInt()
                 r++
             }
-            val smp = RowSample(slotStart + bp / 2L, best.toInt(), warm, r1 - r0)
+            val nRows = (r1 - r0).coerceAtLeast(1)
+            val smp = RowSample(slotStart + bp / 2L, best.toInt(), warm, nRows,
+                (rSum / nRows).toInt(), (gSum / nRows).toInt(), (bSum / nRows).toInt())
             // Frame-boundary arithmetic leaves one-row slivers. They are neither ON nor OFF;
             // fold them into the adjacent real slot of the same camera frame.
             if (r1 - r0 < 12) {
@@ -718,7 +749,11 @@ class UflashRx(
     // Paper Eq.18-21: sliding-window adaptive threshold tau = mu + omega*sigma.
     // omega is configurable (paper picks optimal omega from Gaussian model; not published).
     @Volatile var omega: Double = 0.5
+    // Dispersion-aware PPM inferred/calibrated per-slot timing offsets (ns). Paper gives method, not values.
+    @Volatile var ppmDispersionNs: LongArray = longArrayOf(0L, 0L, 0L, 0L)
     @Volatile var channelWeights: DoubleArray = doubleArrayOf(0.299, 0.587, 0.114) // R,G,B
+    // Burst-aware Viterbi (published weight form w1=1+alpha*p_b, w2=1+beta*L_b; application inferred).
+    @Volatile var burstCfg: BurstMetricConfig = BurstMetricConfig()
 
     data class SlidingThreshold(val mu: Double, val sigma: Double, val tau: Double)
 
@@ -741,6 +776,29 @@ class UflashRx(
     fun softFromChannels(r: Int, g: Int, b: Int, thr: Double, sw: Double): Int {
         val y = channelWeights[0] * r + channelWeights[1] * g + channelWeights[2] * b
         return softFromLuma(y.toInt(), thr, sw)
+    }
+
+    /** Paper-style local adaptive threshold for OOK sample stream: tau = mu + omega*sigma. */
+    private fun localThr(samples: List<RowSample>, idx: Int, fallbackThr: Double): Double {
+        val w = 15
+        val half = w / 2
+        val from = maxOf(0, idx - half)
+        val to = minOf(samples.size - 1, idx + half)
+        if (to - from < 4) return fallbackThr
+        var sum = 0.0
+        var n = 0
+        for (i in from..to) { sum += samples[i].luma.toDouble(); n++ }
+        val mu = sum / n
+        var variance = 0.0
+        for (i in from..to) { val d = samples[i].luma.toDouble() - mu; variance += d * d }
+        val sigma = kotlin.math.sqrt(variance / n)
+        val tau = mu + omega * sigma
+        return when {
+            swing <= 0.0 -> fallbackThr
+            tau < lumaLo - swing -> fallbackThr
+            tau > lumaHi + swing -> fallbackThr
+            else -> tau
+        }
     }
 
     private fun softFromLuma(luma: Int, thr: Double, sw: Double): Int {
@@ -775,11 +833,41 @@ class UflashRx(
     }
 
     /** One soft RS-OOK observation from a slot sample; ambiguous partial stripes become erasures. */
-    private fun softOfRsSample(smp: RowSample): Int {
+    private fun softOfRsSample(smp: RowSample, localTau255: Double? = null): Int {
         if (smp.rows <= 0) return 0
         val frac = smp.warm.toDouble() / smp.rows
         if (frac > 0.10 && frac < 0.25) return 0
-        return softFromLuma((255.0 * frac).toInt(), 0.12 * 255.0 + ambientOffset, 255.0)
+        val tau = localTau255 ?: (0.12 * 255.0 + ambientOffset)
+        return softFromLuma((255.0 * frac).toInt(), tau, 255.0)
+    }
+
+    private fun localRsTau255(samples: List<RowSample>, idx: Int): Double {
+        val w = 15
+        val half = w / 2
+        val from = maxOf(0, idx - half)
+        val to = minOf(samples.size - 1, idx + half)
+        if (to - from < 4) return 0.12 * 255.0 + ambientOffset
+        var sum = 0.0
+        var n = 0
+        for (i in from..to) {
+            val s = samples[i]
+            if (s.rows <= 0) continue
+            sum += (s.warm.toDouble() / s.rows) * 255.0
+            n++
+        }
+        if (n < 4) return 0.12 * 255.0 + ambientOffset
+        val mu = sum / n
+        var v = 0.0
+        for (i in from..to) {
+            val s = samples[i]
+            if (s.rows <= 0) continue
+            val x = (s.warm.toDouble() / s.rows) * 255.0
+            val d = x - mu
+            v += d * d
+        }
+        val sigma = kotlin.math.sqrt(v / n)
+        // Inferred application of paper tau=mu+omega*sigma to RS warm-fraction signal.
+        return (mu + omega * sigma).coerceIn(5.0, 200.0)
     }
 
     /** Frame observation inside [start, end), or an erasure when no camera frame covers it. */
@@ -802,7 +890,15 @@ class UflashRx(
         val edge = minOf(periodNs / 10, 3_000_000L)
         while (i < samples.size && samples[i].t < end) {
             val smp = samples[i]
-            val v = if (rollingShutter) softOfRsSample(smp) else softFromLuma(smp.luma, thr, sw)
+            val v = if (rollingShutter) {
+                // Adaptive threshold (paper tau=mu+omega*sigma) applied to RS warm-fraction signal.
+                // RS uses warm-fraction/luma stripe count; RGB weighting is applied in non-RS and PPM paths.
+                softOfRsSample(smp, localRsTau255(samples, i))
+            } else {
+                val localTau = localThr(samples, i, thr)
+                if (smp.r >= 0) softFromChannels(smp.r, smp.g, smp.b, localTau, sw)
+                else softFromLuma(smp.luma, localTau, sw)
+            }
             val dist = minOf(smp.t - start, end - smp.t)
             val w = if (dist < edge) dist.toDouble() / edge else 1.0
             sum += v * w
@@ -882,8 +978,15 @@ class UflashRx(
             val stop = t0 + needNs
             var score = 0
             while (i < samples.size && samples[i].t < stop) {
-                val v = if (rollingShutter) softOfRsSample(samples[i]) else softFromLuma(samples[i].luma, thr, sw)
-                score += expectedAt(samples[i].t - t0) * v
+                val smp = samples[i]
+                val v = if (rollingShutter) {
+                    softOfRsSample(smp, localRsTau255(samples, i))
+                } else {
+                    val localTau = localThr(samples, i, thr)
+                    if (smp.r >= 0) softFromChannels(smp.r, smp.g, smp.b, localTau, sw)
+                    else softFromLuma(smp.luma, localTau, sw)
+                }
+                score += expectedAt(smp.t - t0) * v
                 i++
             }
             return score
@@ -993,14 +1096,15 @@ class UflashRx(
         // START comes from the preamble lock: the first START bit is often edge-attenuated
         // below the marker threshold, so searching for an 8-high run picks bit 17 and shifts
         // the whole frame. STOP is searched normally (no erasures at 35 ms).
-        val knownStop = if (rollingShutter && expectedBits > 0) {
+        val knownStop = if (rollingShutter && expectedBits > 0 && rllCodec.fixedLength) {
             val convLen = ConvCodec(puncturing).encodedLength(expectedBits)
             val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
-            UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS + ((bodyLen + 3) / 4) * 5
+            val paddedBodyLen = ((bodyLen + 3) / 4) * 4
+            UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS + rllCodec.encodedLen(paddedBodyLen)
         } else -1
         decodeAttempts++
         var parsed = UflashLink.parseFrameSoft(
-            soft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop, rollingShutter)
+            soft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop, rollingShutter, rllCodec, burstCfg)
         // Sparse rolling-shutter samples produce several nearly equal marker peaks. Keep the
         // top candidates and let CRC pick the real frame instead of blindly trusting the
         // highest correlation value.
@@ -1014,7 +1118,7 @@ class UflashRx(
                 for (k in 0 until n) candSoft.add(slotValue(cand, k))
                 val candParsed = UflashLink.parseFrameSoft(
                     candSoft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop,
-                    rollingShutter)
+                    rollingShutter, rllCodec, burstCfg)
                 if (candParsed != null) {
                     parsed = candParsed
                     t0 = cand
@@ -1046,7 +1150,7 @@ class UflashRx(
                     for (k in 0 until altMax) altSoft.add(slotValue(alt, k))
                     val altParsed = UflashLink.parseFrameSoft(
                         altSoft, puncturing, expectedBits, UflashFrame.PREAMBLE_BITS, knownStop,
-                        rollingShutter)
+                        rollingShutter, rllCodec, burstCfg)
                     if (altParsed != null) {
                         parsed = altParsed
                         softBuf = altSoft
@@ -1103,6 +1207,33 @@ class UflashRx(
      * experiment each sub-slot is one full bit period so a 30 fps camera observes every slot.
      * The OOK path above is untouched.
      */
+    /**
+     * Inferred dispersion estimator (paper Sec 4.5/4.6 concept; numeric estimator not published).
+     * Compares per-channel bright-sample timing centroids over preamble window to estimate
+     * relative arrival delay (R,G,B) in ns. Green is reference (0). Falls back to zeros.
+     */
+    private fun estimatePpmDispersion(samples: List<RowSample>, t0: Long, endT: Long) {
+        val rs = ArrayList<Long>(); val gs = ArrayList<Long>(); val bs = ArrayList<Long>()
+        for (s in samples) {
+            if (s.t < t0 || s.t > endT || s.r < 0) continue
+            val m = (s.r + s.g + s.b) / 3.0
+            if (s.r > m + 2.0) rs.add(s.t)
+            if (s.g > m + 2.0) gs.add(s.t)
+            if (s.b > m + 2.0) bs.add(s.t)
+        }
+        if (rs.size < 10 || gs.size < 10 || bs.size < 10) {
+            diagnostic("PPM dispersion estimate skipped (insufficient RGB samples r=${rs.size} g=${gs.size} b=${bs.size}); keeping ${ppmDispersionNs.joinToString(",")}")
+            return
+        }
+        fun med(v: List<Long>): Long { val a = v.sorted(); return a[a.size / 2] }
+        val mg = med(gs)
+        val maxOff = maxOf(1L, subPeriodNs)
+        val dr = (med(rs) - mg).coerceIn(-maxOff, maxOff)
+        val db = (med(bs) - mg).coerceIn(-maxOff, maxOff)
+        ppmDispersionNs = longArrayOf(dr, 0L, db)
+        diagnostic("PPM dispersion estimated (inferred): R=${dr}ns G=0ns B=${db}ns from preamble")
+    }
+
     private fun tryDecodePpm(
         samples: List<RowSample>, thr: Double, sw: Double,
         bp: Long, subNs: Long, frameTs: Long, cameraHandler: Handler
@@ -1132,10 +1263,11 @@ class UflashRx(
             val stop = t0 + needNs
             var score = 0
             while (i < samples.size && samples[i].t < stop) {
-                val rel = samples[i].t - t0
+                val smp = samples[i]
+                val rel = smp.t - t0
                 val k = (rel / symNs).toInt()
                 val s = ((rel % symNs) / subNs).toInt()
-                val v = softFromLuma(samples[i].luma, thr, sw)
+                val v = if (smp.r >= 0) softFromChannels(smp.r, smp.g, smp.b, thr, sw) else softFromLuma(smp.luma, thr, sw)
                 // A dark frame is not evidence for any sub-slot: with one-hot PPM, darkness
                 // at three sub-slots would otherwise produce a strong false lock before TX.
                 if (v > 0) score += if (s == expectedSub(k)) v else -v
@@ -1167,7 +1299,8 @@ class UflashRx(
             if (bestScore < 600) return
             lockedT = bestT
             lockedScore = bestScore
-            diagnostic("PPM preamble lock t=$bestT score=$bestScore")
+            estimatePpmDispersion(samples, bestT, bestT + needNs)
+            diagnostic("PPM preamble lock t=$bestT score=$bestScore dispNs=${ppmDispersionNs.joinToString(",")} (inferred)")
         }
 
         val t0 = lockedT
@@ -1204,18 +1337,12 @@ class UflashRx(
                 val sum = a + b + c + d
                 // Higher is better: candidate sub-slot ON, the other three OFF.
                 val score = intArrayOf(4 * a - sum, 4 * b - sum, 4 * c - sum, 4 * d - sum)
-                // TX maps (first bit, second bit) to 2*first + second; emit MSB first.
-                for (bitPos in 1 downTo 0) {
-                    var best1 = Int.MIN_VALUE
-                    var best0 = Int.MIN_VALUE
-                    for (sym in 0..3) {
-                        if (((sym shr bitPos) and 1) == 1) best1 = maxOf(best1, score[sym])
-                        else best0 = maxOf(best0, score[sym])
-                    }
-                    val v = maxOf(-127, minOf(127, best1 - best0))
-                    if (v == 0) erasures++
-                    out.add(v)
-                }
+                // Dispersion-aware boundary adjustment (paper Eq.17): boundaries can be shifted by
+                // estimated per-channel arrival delays. Inferred/default zero for air/white LED.
+                val adjusted = Ppm4.adjustScoresByDispersion(score, ppmDispersionNs, subNs)
+                // Soft demap (paper 4-PPM): 2 bits/symbol.
+                val bits2 = Ppm4.softDemap(adjusted)
+                for (v in bits2) { if (v == 0) erasures++; out.add(v) }
                 s++
             }
             return Pair(out, erasures)
@@ -1232,7 +1359,7 @@ class UflashRx(
         val attempted = soft.size >= 40
         if (attempted) decodeAttempts++
         var parsed = if (attempted)
-            UflashLink.parseFrameSoft(soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
+            UflashLink.parseFrameSoft(soft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1, rll = rllCodec, burstCfg = burstCfg)
         else null
 
         if (parsed == null && soft.size >= 40) {
@@ -1245,7 +1372,7 @@ class UflashRx(
                     val (altSoft, altEr) = softAt(alt)
                     if (altSoft.size < 40) continue
                     val altParsed = UflashLink.parseFrameSoft(
-                        altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1)
+                        altSoft, puncturing, -1, UflashFrame.PREAMBLE_BITS, -1, rll = rllCodec, burstCfg = burstCfg)
                     if (altParsed != null) {
                         parsed = altParsed
                         softBuf = ArrayList(altSoft)
@@ -1338,6 +1465,85 @@ class UflashRx(
             lockScore = lockedScore,
             lastFailure = lastDecodeFailure
         )
+    }
+
+    /**
+     * Per-row Y/R/G/B profile from YUV_420_888 over the brightest column ROI.
+     * RGB is used for dispersion-aware soft combining (paper Sec 4.5/4.6). If UV planes are
+     * unavailable, R/G/B fall back to Y (luma-only path).
+     */
+    private fun rgbRowProfile(img: Image): RgbProfile {
+        val yPlane = img.planes[0]
+        val w = img.width
+        val h = img.height
+        val yBuf = yPlane.buffer
+        val yRs = yPlane.rowStride
+        val yPs = yPlane.pixelStride
+
+        // ROI selection from Y (same as rowProfile).
+        val colSum = LongArray(w)
+        var r = 0
+        while (r < h) {
+            val base = r * yRs
+            for (x in 0 until w) colSum[x] += (yBuf.get(base + x * yPs).toInt() and 0xFF).toLong()
+            r += 4
+        }
+        val win = maxOf(16, w / 8)
+        var cur = 0L
+        for (x in 0 until win) cur += colSum[x]
+        var best = cur; var bestX = 0
+        for (x in 1..(w - win)) {
+            cur += colSum[x + win - 1] - colSum[x - 1]
+            if (cur > best) { best = cur; bestX = x }
+        }
+
+        val outY = FloatArray(h)
+        val outR = FloatArray(h)
+        val outG = FloatArray(h)
+        val outB = FloatArray(h)
+
+        val hasUv = img.planes.size >= 3
+        val uPlane = if (hasUv) img.planes[1] else null
+        val vPlane = if (hasUv) img.planes[2] else null
+        val uBuf = uPlane?.buffer; val vBuf = vPlane?.buffer
+        val uRs = uPlane?.rowStride ?: 0; val vRs = vPlane?.rowStride ?: 0
+        val uPs = uPlane?.pixelStride ?: 1; val vPs = vPlane?.pixelStride ?: 1
+        // Chroma subsampling assumption for YUV420: 2x2. Clamp to bounds.
+        val chromaH = if (hasUv) (h + 1) / 2 else 0
+        val chromaW = if (hasUv) (w + 1) / 2 else 0
+
+        for (yRow in 0 until h) {
+            val yBase = yRow * yRs + bestX * yPs
+            var sy = 0; var sr = 0; var sg = 0; var sb = 0
+            val cRow = minOf(chromaH - 1, yRow / 2).coerceAtLeast(0)
+            val uvBaseRowU = cRow * uRs
+            val uvBaseRowV = cRow * vRs
+            for (x in 0 until win) {
+                val yy = yBuf.get(yBase + x * yPs).toInt() and 0xFF
+                sy += yy
+                if (hasUv && uBuf != null && vBuf != null && chromaW > 0) {
+                    val cCol = minOf(chromaW - 1, (bestX + x) / 2).coerceAtLeast(0)
+                    val uu = (uBuf.get(uvBaseRowU + cCol * uPs).toInt() and 0xFF) - 128
+                    val vv = (vBuf.get(uvBaseRowV + cCol * vPs).toInt() and 0xFF) - 128
+                    // Integer BT.601 YUV->RGB approximation.
+                    var rr = yy + ((1436 * vv) shr 10)
+                    var gg = yy - ((352 * uu + 731 * vv) shr 10)
+                    var bb = yy + ((1815 * uu) shr 10)
+                    if (rr < 0) rr = 0 else if (rr > 255) rr = 255
+                    if (gg < 0) gg = 0 else if (gg > 255) gg = 255
+                    if (bb < 0) bb = 0 else if (bb > 255) bb = 255
+                    sr += rr; sg += gg; sb += bb
+                } else {
+                    sr += yy; sg += yy; sb += yy
+                }
+            }
+            val inv = 1f / win
+            outY[yRow] = sy * inv
+            outR[yRow] = sr * inv
+            outG[yRow] = sg * inv
+            outB[yRow] = sb * inv
+        }
+        return RgbProfile(outY, outR, outG, outB)
     }
 
     /**

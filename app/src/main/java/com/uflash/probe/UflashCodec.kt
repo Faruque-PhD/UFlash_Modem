@@ -1,6 +1,7 @@
 package com.uflash.probe
 
 import kotlin.math.abs
+import kotlin.math.pow
 
 /**
  * U-Flash style channel codec.
@@ -42,28 +43,152 @@ interface RllCodec {
     val params: RllParams
     fun encode(bits: List<Int>): List<Int>
     fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>>
+    /** Encoded length for a body of [inputBits] bits (after padding to codec block). */
+    fun encodedLen(inputBits: Int): Int
+    /** True when encodedLen is exact/deterministic (block code). False for variable-length stuffing. */
+    val fixedLength: Boolean get() = true
 }
 
 object AdaptiveRll {
     /**
-     * Paper: d=f(I_amb), k=g(I_amb). Exact functions are not published.
-     * Default mapping (configurable): brighter ambient -> allow tighter runs (smaller k)
-     * because contrast is lower; dark ambient -> allow wider runs.
+     * Paper: d=f(I_amb), k=g(I_amb). Exact functions are NOT published.
+     * These mappings are INFERRED / experimentally calibrated (do not claim paper-exact).
+     * Accounts for camera gamma and Weber brightness sensitivity proxy (paper Eq.15 described).
      */
-    fun paramsForAmbientLux(iAmbLux: Double): RllParams = when {
-        iAmbLux >= 500.0 -> RllParams(d = 0, k = 3, name = "RLL-amb-high")
-        iAmbLux >= 100.0 -> RllParams(d = 0, k = 4, name = "RLL-amb-mid")
-        else -> RllParams(d = 0, k = 5, name = "RLL-amb-low")
+    @Volatile var gamma: Double = 2.2          // inferred default camera gamma
+    @Volatile var weberFraction: Double = 0.02  // inferred Weber fraction (JND proxy)
+    @Volatile var iRefLux: Double = 100.0      // inferred reference ambient
+    @Volatile var kDark: Int = 6                // inferred k for dark/low ambient
+    @Volatile var kMid: Int = 4                 // inferred k for mid ambient
+    @Volatile var kBright: Int = 3              // inferred k for bright ambient
+
+    fun paramsForAmbientLux(iAmbLux: Double): RllParams {
+        val iAmb = kotlin.math.max(0.0, iAmbLux)
+        // Gamma-compressed perceived brightness proxy (Eq.15 concept: gamma/Weber sensitivity).
+        val perceived = (iAmb / kotlin.math.max(1.0, iRefLux)).pow(1.0 / kotlin.math.max(0.1, gamma))
+        val weberDelta = weberFraction * kotlin.math.max(1.0, iAmb) // Weber sensitivity proxy (inferred, Eq.15 concept)
+        // Inferred mapping direction: higher ambient/perceived brightness -> smaller k (shorter max run)
+        // to preserve transitions under brightness compression/saturation. d kept 0 (inferred).
+        val k = when {
+            perceived >= 1.5 || iAmb >= 500.0 -> kBright
+            perceived >= 0.7 || iAmb >= 100.0 -> kMid
+            else -> kDark
+        }.coerceIn(2, 7) // keep < START/STOP run length (8) so markers remain distinguishable
+        val d = 0
+        return RllParams(d = d, k = k, name = "DK(d=$d,k=$k,amb=${"%.0f".format(iAmb)}lx,g=${"%.2f".format(gamma)},W=${"%.3f".format(weberFraction)},dW=${"%.1f".format(weberDelta)},inferred)")
     }
 
-    /** Returns the concrete codec. Only 4B5B is implemented/verified; others fall back to 4B5B. */
-    fun forAmbientLux(iAmbLux: Double): RllCodec = Rll4b5bCodec
+    fun forAmbientLux(iAmbLux: Double): RllCodec {
+        val p = paramsForAmbientLux(iAmbLux)
+        return DkRllCodec(p)
+    }
+
+    fun byName(name: String, ambientLux: Double = 0.0): RllCodec = when {
+        name.startsWith("4B5B") -> Rll4b5bCodec
+        name.startsWith("Manchester") -> ManchesterRllCodec
+        name.startsWith("Adaptive") || name.startsWith("DK") -> forAmbientLux(ambientLux)
+        else -> Rll4b5bCodec
+    }
 }
 
 object Rll4b5bCodec : RllCodec {
     override val params: RllParams = RllParams(0, 4, "4B5B")
     override fun encode(bits: List<Int>): List<Int> = Rll4b5b.encode(bits)
     override fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>> = Rll4b5b.decodeSoft(soft)
+    override fun encodedLen(inputBits: Int): Int = ((inputBits + 3) / 4) * 5
+    override val fixedLength: Boolean = true
+}
+
+/** Manchester line code: 0->01, 1->10. Max run length k=2, guaranteed transition per bit. */
+object ManchesterRllCodec : RllCodec {
+    override val params: RllParams = RllParams(0, 2, "Manchester")
+    override fun encode(bits: List<Int>): List<Int> {
+        val out = ArrayList<Int>(bits.size * 2)
+        for (b in bits) {
+            if ((b and 1) == 1) { out.add(1); out.add(0) } else { out.add(0); out.add(1) }
+        }
+        return out
+    }
+    override fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>> {
+        val out = ArrayList<Int>(soft.size / 2)
+        val conf = ArrayList<Int>(soft.size / 2)
+        var i = 0
+        while (i + 2 <= soft.size) {
+            val a = soft[i]; val b = soft[i + 1]
+            // 1 -> (1,-1), 0 -> (-1,1). score positive => bit 1.
+            val score = a - b
+            val bit = if (score >= 0) 1 else 0
+            out.add(bit)
+            val margin = kotlin.math.abs(score) / 2
+            conf.add(maxOf(-127, minOf(127, (if (bit == 1) margin else -margin))))
+            i += 2
+        }
+        return Pair(out, conf)
+    }
+    override fun encodedLen(inputBits: Int): Int = inputBits * 2
+    override val fixedLength: Boolean = true
+}
+
+/**
+ * Genuine (d,k) run-length constrained codec (max-run k enforced by bit stuffing; d supported as 0).
+ * Paper specifies d=f(Iamb),k=g(Iamb) but does not publish f/g; d/k are configurable/inferred.
+ * Variable-length: encodedLen is a worst-case bound (used only for budgeting); RX uses LEN/STOP logic.
+ */
+class DkRllCodec(
+    override val params: RllParams,
+) : RllCodec {
+    override val fixedLength: Boolean = false
+
+    override fun encode(bits: List<Int>): List<Int> {
+        require(params.k >= 2) { "k must be >=2" }
+        require(params.d == 0) { "Only d=0 is supported by this bit-stuffing (d,k) codec (d=${params.d}); d>0 requires block/sequence code (not implemented)." }
+        val out = ArrayList<Int>(bits.size + bits.size / params.k + 4)
+        var run = 0
+        var last = -1
+        for (raw in bits) {
+            val b = raw and 1
+            if (last != -1 && b == last && run >= params.k) {
+                val stuffed = 1 - b
+                out.add(stuffed)
+                last = stuffed
+                run = 1
+            }
+            out.add(b)
+            run = if (b == last) run + 1 else 1
+            last = b
+        }
+        return out
+    }
+
+    override fun decodeSoft(soft: List<Int>): Pair<List<Int>, List<Int>> {
+        val out = ArrayList<Int>(soft.size)
+        val conf = ArrayList<Int>(soft.size)
+        var run = 0
+        var last = -1
+        var i = 0
+        while (i < soft.size) {
+            val s = soft[i]
+            val b = if (s >= 0) 1 else 0
+            if (last != -1 && b == last && run >= params.k) {
+                // stuffed bit: drop it (it was inserted to break max run)
+                i++
+                last = b
+                run = 1
+                continue
+            }
+            out.add(b)
+            conf.add(maxOf(-127, minOf(127, s)))
+            run = if (b == last) run + 1 else 1
+            last = b
+            i++
+        }
+        return Pair(out, conf)
+    }
+
+    override fun encodedLen(inputBits: Int): Int {
+        val stuffed = if (params.k > 0) (inputBits + params.k - 1) / params.k else 0
+        return inputBits + stuffed
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -233,18 +358,105 @@ object Ppm4 {
         val b1 = (maxOf(slotScores[1], slotScores[3]) - maxOf(slotScores[0], slotScores[2])).coerceIn(-127, 127)
         return intArrayOf(b0, b1)
     }
+
+    /**
+     * Dispersion-aware slot adjustment (paper Sec 4.5/4.6, Eq.17 boundary concept).
+     * Applies inferred/calibrated per-slot timing offsets by reweighting slot scores.
+     * Without per-channel RGB samples we approximate by shifting confidence toward adjacent slot
+     * when offset indicates boundary moved; offsets are inferred (paper does not publish values).
+     */
+    fun adjustScoresByDispersion(slotScores: IntArray, slotOffsetNs: LongArray, subNs: Long): IntArray {
+        if (slotOffsetNs.size != 4 || subNs <= 0L) return slotScores
+        if (slotOffsetNs.all { it == 0L }) return slotScores
+        val out = slotScores.copyOf()
+        for (i in 0..3) {
+            val shift = slotOffsetNs[i].toDouble() / subNs.toDouble()
+            if (shift == 0.0) continue
+            val j = when {
+                shift > 0 -> minOf(3, i + 1)
+                else -> maxOf(0, i - 1)
+            }
+            val delta = (kotlin.math.abs(shift) * (slotScores[i] - slotScores[j]) * 0.25).toInt()
+            out[i] = (out[i] - delta).coerceIn(-32767, 32767)
+            out[j] = (out[j] + delta).coerceIn(-32767, 32767)
+        }
+        return out
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
 // Burst-aware Viterbi metric helper (paper Eq.25-27 style, configurable; paper omits exact formula).
 // ------------------------------------------------------------------------------------------------
+/** Inferred/tunable parameters for published burst-weight form w1=1+alpha*p_b, w2=1+beta*L_b. */
+data class BurstMetricConfig(
+    val alpha: Double = 1.0,      // inferred/tunable (paper gives form, not alpha)
+    val beta: Double = 0.25,      // inferred/tunable
+    val window: Int = 16,         // inferred/tunable estimation window
+    val unreliableAbs: Int = 20,  // inferred/tunable soft-confidence threshold
+    val enabled: Boolean = true
+)
+
 object BurstMetric {
-    fun weightsFromBurstStats(burstProbability: Double, avgBurstLen: Double): Pair<Double, Double> {
-        val p = burstProbability.coerceIn(0.0, 0.99)
-        val l = avgBurstLen.coerceAtLeast(1.0)
-        val w2 = (1.0 / (1.0 + l)).coerceIn(0.1, 1.0)
-        val w1 = (1.0 - p * 0.5).coerceIn(0.2, 1.0)
+    /** Published weight form (as provided): w1 = 1 + alpha*p_b, w2 = 1 + beta*L_b. */
+    fun weightsFromBurstStats(
+        burstProbability: Double,
+        avgBurstLen: Double,
+        alpha: Double = 1.0,
+        beta: Double = 0.25
+    ): Pair<Double, Double> {
+        val p = burstProbability.coerceIn(0.0, 1.0)
+        val l = avgBurstLen.coerceAtLeast(0.0)
+        val w1 = 1.0 + alpha * p
+        val w2 = 1.0 + beta * l
         return Pair(w1, w2)
+    }
+
+    /**
+     * Estimate burst probability and average burst length from soft decisions.
+     * Unreliable positions are erasures/low-confidence samples (|soft| <= unreliableAbs).
+     * Returns (p_b, L_b, per-index weight multiplier for Viterbi branch metric).
+     */
+    fun estimate(
+        soft: IntArray,
+        cfg: BurstMetricConfig = BurstMetricConfig()
+    ): Triple<Double, Double, DoubleArray> {
+        val n = soft.size
+        if (n == 0) return Triple(0.0, 0.0, DoubleArray(0))
+        val unreliable = BooleanArray(n) { kotlin.math.abs(soft[it]) <= cfg.unreliableAbs }
+        var unreliableCount = 0
+        var bursts = 0
+        var burstLenSum = 0
+        var i = 0
+        while (i < n) {
+            if (unreliable[i]) {
+                var len = 0
+                while (i < n && unreliable[i]) { len++; i++ }
+                bursts++
+                burstLenSum += len
+                unreliableCount += len
+            } else i++
+        }
+        val pB = unreliableCount.toDouble() / n.toDouble()
+        val lB = if (bursts > 0) burstLenSum.toDouble() / bursts.toDouble() else 0.0
+        val (w1, w2) = weightsFromBurstStats(pB, lB, cfg.alpha, cfg.beta)
+        // Inferred application: down-weight unreliable/bursty observations so Viterbi relies more on
+        // reliable parity observations. Exact paper combination not specified.
+        val weights = DoubleArray(n) { 1.0 }
+        if (!cfg.enabled) return Triple(pB, lB, weights)
+        i = 0
+        while (i < n) {
+            if (unreliable[i]) {
+                val start = i
+                var len = 0
+                while (i < n && unreliable[i]) { len++; i++ }
+                val localW = if (len >= 2) (1.0 / w2) else (1.0 / w1)
+                for (j in start until start + len) weights[j] = localW.coerceIn(0.05, 1.0)
+            } else {
+                weights[i] = 1.0
+                i++
+            }
+        }
+        return Triple(pB, lB, weights)
     }
 }
 
@@ -278,8 +490,10 @@ class ConvCodec(private val puncture: IntArray) {
     /**
      * Soft-decision Viterbi decode. soft[i] in [-127, 127], 0 = erasure (punctured slot).
      * Inserts zero-metric placeholders at punctured positions, then runs a 4-state trellis.
+     * Burst-aware weighting (published form): w1=1+alpha*p_b, w2=1+beta*L_b estimated from soft decisions.
+     * Application of weights to branch metric is inferred (paper gives weight form, not full formula).
      */
-    fun decode(soft: IntArray, infoBits: Int): List<Int> {
+    fun decode(soft: IntArray, infoBits: Int, burstCfg: BurstMetricConfig = BurstMetricConfig()): List<Int> {
         val unpuncturedLen = (infoBits + 2) * 2
         val expanded = IntArray(unpuncturedLen)
         var p = 0
@@ -289,6 +503,8 @@ class ConvCodec(private val puncture: IntArray) {
                 p++
             }
         }
+
+        val (_, _, weights) = BurstMetric.estimate(expanded, burstCfg)
 
         val nStates = 4
         val inf = 1_000_000
@@ -310,10 +526,16 @@ class ConvCodec(private val puncture: IntArray) {
                     val g2 = b xor s2
                     val ns = (b shl 1) or s1
                     val idx = t * 2
-                    var bm = 0
-                    if (idx < expanded.size) bm += if (g1 == 1) expanded[idx] else -expanded[idx]
-                    if (idx + 1 < expanded.size) bm += if (g2 == 1) expanded[idx + 1] else -expanded[idx + 1]
-                    val nm = m - bm
+                    var bm = 0.0
+                    if (idx < expanded.size) {
+                        val w = if (idx < weights.size) weights[idx] else 1.0
+                        bm += w * (if (g1 == 1) expanded[idx] else -expanded[idx])
+                    }
+                    if (idx + 1 < expanded.size) {
+                        val w = if (idx + 1 < weights.size) weights[idx + 1] else 1.0
+                        bm += w * (if (g2 == 1) expanded[idx + 1] else -expanded[idx + 1])
+                    }
+                    val nm = m - bm.toInt()
                     if (nm < next[ns]) { next[ns] = nm; nextBack[ns] = state }
                 }
             }
@@ -427,7 +649,10 @@ object UflashLink {
     }
 
     /** Build the full on-air bit stream for one 980-bit (or any length) embedding. */
-    fun buildFrame(payload: List<Int>, puncturing: IntArray, interleaved: Boolean = false, gap2: Boolean = false): List<Int> {
+    fun buildFrame(
+        payload: List<Int>, puncturing: IntArray, interleaved: Boolean = false, gap2: Boolean = false,
+        rll: RllCodec = Rll4b5bCodec
+    ): List<Int> {
         val conv = ConvCodec(puncturing).encode(payload)
         val len = payload.size
         val body = ArrayList<Int>(16 + conv.size + 16)
@@ -435,7 +660,7 @@ object UflashLink {
         body.addAll(conv)
         for (b in Crc16.toBits(Crc16.compute(conv))) body.add(b)
         val padded = padToMultipleOf4(body)
-        val line = Rll4b5b.encode(padded)
+        val line = rll.encode(padded)
         val frame = ArrayList<Int>()
         frame.addAll((if (gap2) UflashFrame.PREAMBLE_GAP2 else UflashFrame.PREAMBLE).asList())
         frame.addAll(UflashFrame.START.asList())
@@ -445,8 +670,8 @@ object UflashLink {
     }
 
     /** Parse a hard-decision bit stream (used by unit tests / clean channels). */
-    fun parseFrame(raw: List<Int>, puncturing: IntArray): Pair<List<Int>, Int>? =
-        parseFrameSoft(raw.map { if (it == 1) 100 else -100 }, puncturing)
+    fun parseFrame(raw: List<Int>, puncturing: IntArray, rll: RllCodec = Rll4b5bCodec): Pair<List<Int>, Int>? =
+        parseFrameSoft(raw.map { if (it == 1) 100 else -100 }, puncturing, rll = rll)
 
     /**
      * Parse a soft bit stream. soft[i] in [-127, 127], 0 = erasure (no camera rows covered it).
@@ -454,7 +679,9 @@ object UflashLink {
      */
     fun parseFrameSoft(
         soft: List<Int>, puncturing: IntArray, expectedBits: Int = -1,
-        knownStart: Int = -1, knownStop: Int = -1, interleaved: Boolean = false
+        knownStart: Int = -1, knownStop: Int = -1, interleaved: Boolean = false,
+        rll: RllCodec = Rll4b5bCodec,
+        burstCfg: BurstMetricConfig = BurstMetricConfig()
     ): Pair<List<Int>, Int>? {
         val hi = 40
         val lo = -40
@@ -478,22 +705,29 @@ object UflashLink {
             // an 8-confident-LOW run is fragile on camera data: one noise-high at the STOP edge
             // moves the detected run many slots later, which then mis-decodes LEN and the CRC.
             // LEN is 16 bits = four 5-bit 4B5B groups, independent of where STOP is.
+            // Only for fixed-length RLL where encodedLen is exact; variable-length stuffing makes
+            // LEN-derived stop position ambiguous (encodedLen is worst-case bound).
             var lenDerived = false
-            if (bodyStart + 20 <= soft.size) {
-                val peek = Rll4b5b.decodeSoft(soft.subList(bodyStart, bodyStart + 20)).first
-                if (peek.size >= 4) {
-                    val len = Crc16.fromBits(peek, 0)
-                    if (len in 1..4096) {
-                        lenDerived = true
-                        val convLen = ConvCodec(puncturing).encodedLength(len)
-                        val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
-                        val lineLen = ((bodyLen + 3) / 4) * 5
-                        val derived = bodyStart + lineLen
-                        if (derived <= soft.size - UflashFrame.STOP_BITS) stopRunStart = derived
+            if (rll.fixedLength) {
+                val probeGroups = 4 // decode first 16 body bits (LEN)
+                val probeSoftLen = rll.encodedLen(probeGroups * 4)
+                if (bodyStart + probeSoftLen <= soft.size) {
+                    val peek = rll.decodeSoft(soft.subList(bodyStart, bodyStart + probeSoftLen)).first
+                    if (peek.size >= 4) {
+                        val len = Crc16.fromBits(peek, 0)
+                        if (len in 1..4096) {
+                            lenDerived = true
+                            val convLen = ConvCodec(puncturing).encodedLength(len)
+                            val bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS
+                            val paddedBodyLen = ((bodyLen + 3) / 4) * 4
+                            val lineLen = rll.encodedLen(paddedBodyLen)
+                            val derived = bodyStart + lineLen
+                            if (derived <= soft.size - UflashFrame.STOP_BITS) stopRunStart = derived
+                        }
                     }
                 }
+                if (lenDerived && stopRunStart < 0) return fail("truncated STOP")
             }
-            if (lenDerived && stopRunStart < 0) return fail("truncated STOP")
         }
         if (stopRunStart < 0) {
             // Fallback for a corrupted LEN field: find the first 8-confident-LOW run.
@@ -519,9 +753,9 @@ object UflashLink {
             val lineSoft = ArrayList<Int>()
             for (i in bodyStart until stop) lineSoft.add(soft[i])
             val line = if (interleaved) RsInterleaver.deinterleave(lineSoft) else lineSoft
-            val (body, bodySoft) = Rll4b5b.decodeSoft(line)
+            val (body, bodySoft) = rll.decodeSoft(line)
             val badRll = 0
-            lastDetail = "z=$z badRll=$badRll body=${body.size}"
+            lastDetail = "z=$z rll=${rll.params.name} badRll=$badRll body=${body.size}"
             if (body.size < 32) continue
             val len = Crc16.fromBits(body, 0)
             val infoBits = if (expectedBits > 0) expectedBits else len
@@ -534,7 +768,7 @@ object UflashLink {
             // Let Viterbi use the RLL confidence to repair groups that mapped to the wrong
             // valid codeword, then verify by re-encoding the recovered payload.
             val softConv = IntArray(convLen) { bodySoft[16 + it] }
-            val payload = ConvCodec(puncturing).decode(softConv, infoBits)
+            val payload = ConvCodec(puncturing).decode(softConv, infoBits, burstCfg)
             val reencoded = ConvCodec(puncturing).encode(payload)
             lastDetail += " crc=${Crc16.compute(reencoded).toString(16)}/${gotCrc.toString(16)}"
             if (Crc16.compute(reencoded) != gotCrc) continue

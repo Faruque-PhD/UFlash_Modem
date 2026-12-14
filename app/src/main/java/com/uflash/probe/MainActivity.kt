@@ -28,6 +28,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.util.Size
 import java.util.Locale
 import kotlin.math.abs
 
@@ -41,7 +42,11 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var tx: UflashTx
     private lateinit var rx: UflashRx
+    private lateinit var hsProbe: HsProbe
+    private lateinit var n60Probe: Normal60Probe
     private lateinit var rxSpinner: Spinner
+    private lateinit var rxSizeSpinner: Spinner
+    private val rxSizes = listOf("1280x720 (default)", "1440x1080 (4:3)", "1920x1080", "960x720", "800x600", "640x480")
     private var camIds: List<String> = emptyList()
     private var lastSent: List<Int> = emptyList()
     private var lastStatusLogMs = 0L
@@ -71,11 +76,18 @@ class MainActivity : Activity() {
     private lateinit var etIso: EditText
     private lateinit var etFps: EditText
     private lateinit var etRepeat: EditText
+    private lateinit var etAmbientLux: EditText
+    private lateinit var etGammaWeber: EditText
+    private lateinit var etKMap: EditText
+    private lateinit var etOmega: EditText
+    private lateinit var etBurst: EditText
     private lateinit var spPayloadMode: Spinner
     private lateinit var spFec: Spinner
     private lateinit var spMod: Spinner
+    private lateinit var spRll: Spinner
 
     private val fecOptions = listOf("1/2 (robust)", "2/3", "3/4", "7/8 (fast)")
+    private val rllOptions = listOf("4B5B (baseline)", "Adaptive (d,k camera-aware, inferred)", "Manchester (k=2)")
     private val punctureFor = listOf(
         ConvCodec.RATE_HALF,
         ConvCodec.RATE_TWO_THIRDS,
@@ -90,6 +102,31 @@ class MainActivity : Activity() {
         else -> "4-PPM"
     }
 
+    private fun manualAmbientLux(): Double? = etAmbientLux.text.toString().trim().toDoubleOrNull()
+
+    private fun effectiveAmbientLux(): Double = manualAmbientLux() ?: rxAmbientLux()
+
+    private fun applyRllTuningFromUi() {
+        val gw = etGammaWeber.text.toString().split(",").map { it.trim() }
+        gw.getOrNull(0)?.toDoubleOrNull()?.let { AdaptiveRll.gamma = it.coerceIn(0.5, 4.0) }
+        gw.getOrNull(1)?.toDoubleOrNull()?.let { AdaptiveRll.weberFraction = it.coerceIn(0.001, 0.5) }
+        val ks = etKMap.text.toString().split(",").map { it.trim().toIntOrNull() }
+        ks.getOrNull(0)?.let { AdaptiveRll.kDark = it.coerceIn(2, 10) }
+        ks.getOrNull(1)?.let { AdaptiveRll.kMid = it.coerceIn(2, 10) }
+        ks.getOrNull(2)?.let { AdaptiveRll.kBright = it.coerceIn(2, 10) }
+    }
+
+    private fun selectedRllCodec(ambientLux: Double = effectiveAmbientLux()): RllCodec {
+        applyRllTuningFromUi()
+        return when (spRll.selectedItemPosition) {
+            1 -> AdaptiveRll.forAmbientLux(ambientLux)
+            2 -> ManchesterRllCodec
+            else -> Rll4b5bCodec
+        }
+    }
+
+    private fun rxAmbientLux(): Double = if (::rx.isInitialized) rx.lastAmbientLux else 0.0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -99,6 +136,8 @@ class MainActivity : Activity() {
         camIds = cm.cameraIdList.toList()
         tx = UflashTx(this) { s -> log(s) }
         rx = UflashRx(this, { s -> setStatus(s) }, { s -> log(s) }, { s -> log("RX_DIAG $s") })
+        hsProbe = HsProbe(this) { s -> log(s) }
+        n60Probe = Normal60Probe(this) { s -> log(s) }
         log("Recording started: ${sessionLog.file.name}")
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
@@ -135,9 +174,24 @@ class MainActivity : Activity() {
 
         spFec = spinner(fecOptions); spFec.setSelection(0)
         spMod = spinner(listOf("RS-OOK (target)", "RS-GAP2 (2sym/frame gap-skip)", "OOK (legacy)", "4-PPM (legacy)"))
+        spRll = spinner(rllOptions); spRll.setSelection(0)
         val rowCfg = LinearLayout(this)
         rowCfg.addView(spFec, weight()); rowCfg.addView(spMod, weight())
         root.addView(label("FEC / modulation:")); root.addView(rowCfg)
+        root.addView(label("RLL (paper: camera-aware RLL; 4B5B is baseline):")); root.addView(spRll)
+        val rowRll = LinearLayout(this)
+        etAmbientLux = edit("", "ambient lux (blank=sensor)")
+        etGammaWeber = edit("2.2,0.02", "gamma,weber (inferred)")
+        etKMap = edit("6,4,3", "kDark,kMid,kBright (inferred)")
+        rowRll.addView(etAmbientLux, weight()); rowRll.addView(etGammaWeber, weight()); rowRll.addView(etKMap, weight())
+        root.addView(label("RLL tune (inferred): ambientLux override, gamma,weberFraction, kDark,kMid,kBright"))
+        root.addView(rowRll)
+        val rowTune = LinearLayout(this)
+        etOmega = edit("0.5", "omega (tau=mu+omega*sigma)")
+        etBurst = edit("1.0,0.25,16,20,1", "alpha,beta,window,unrel,enabled")
+        rowTune.addView(etOmega, weight()); rowTune.addView(etBurst, weight())
+        root.addView(label("RX tune (inferred): omega for adaptive threshold; burst Viterbi alpha,beta,window,unreliableAbs,enabled"))
+        root.addView(rowTune)
 
         etBitMs = edit("6", "ms per LED slot")
         root.addView(label("LED slot (ms) - RS target = 2ms + 1/2 FEC (~192 payload bps); 6ms fallback = ~64 payload bps. Neither decoded in HW tests.")); root.addView(etBitMs)
@@ -163,11 +217,28 @@ class MainActivity : Activity() {
         val rowCfgRx = LinearLayout(this)
         rowCfgRx.addView(etExp, weight()); rowCfgRx.addView(etIso, weight()); rowCfgRx.addView(etFps, weight())
         root.addView(label("Exposure (us) / ISO / fps:")); root.addView(rowCfgRx)
+        rxSizeSpinner = Spinner(this)
+        rxSizeSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, rxSizes)
+        root.addView(label("RX size (YUV):")); root.addView(rxSizeSpinner)
         root.addView(label("RS-OOK: Camera2 YUV at 30fps; SENSOR_ROLLING_SHUTTER_SKEW maps sensor rows to LED slots. No verified 180bps decode on these A34s."))
         val rowRx = LinearLayout(this)
         rowRx.addView(button("RX start") { startRx() }, weight())
         rowRx.addView(button("RX stop") { rx.stop(); log("RX stopped by user") }, weight())
         root.addView(rowRx)
+        val rowCap = LinearLayout(this)
+        rowCap.addView(button("CAP dump") { dumpCapabilities() }, weight())
+        rowCap.addView(button("Skew probe") { probeSkews() }, weight())
+        root.addView(rowCap)
+        val rowHs = LinearLayout(this)
+        rowHs.addView(button("HS 120 probe") { hsProbe.start(120) }, weight())
+        rowHs.addView(button("HS 240 probe") { hsProbe.start(240) }, weight())
+        rowHs.addView(button("HS stop") { hsProbe.stop() }, weight())
+        root.addView(rowHs)
+        val rowN60 = LinearLayout(this)
+        rowN60.addView(button("N60 1080p") { n60Probe.start(60, 1920, 1080) }, weight())
+        rowN60.addView(button("N60 720p") { n60Probe.start(60, 1280, 720) }, weight())
+        rowN60.addView(button("N60 stop") { n60Probe.stop() }, weight())
+        root.addView(rowN60)
 
         statusView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f; setPadding(0, 12, 0, 12) }
         root.addView(statusView)
@@ -188,37 +259,44 @@ class MainActivity : Activity() {
     }
 
     private fun applyRollingPreset() {
-        // Paper-rate candidate: 768 payload bits in a 1997-slot frame at 2 ms/slot is
-        // ~192 payload bps including CRC16, RLL and rate-1/2 FEC. It was tested on both
-        // A34s but never produced a CRC-valid frame; 6 ms is the most stable fallback.
         spFec.setSelection(0)          // 1/2 rate
         spMod.setSelection(0)          // RS-OOK
-        etBitMs.setText("2")
-        etExp.setText("300")
-        etIso.setText("400")
-        etFps.setText("30")
-        log("RS-OOK 180bps target preset: 2ms slots, 1/2 FEC, ~192 payload bps (no verified HW decode)")
-    }
-
-    private fun applyGapAware2SymPreset() {
-        // Gap-aware 2-symbols-per-frame experiment (A34 30fps rolling shutter).
-        // Readout window = 20.57ms, dead gap = 12.76ms per 33.33ms frame.
-        // 10ms slot => 2 slots fit inside the 20.57ms visible window (20ms), 3rd falls in gap.
-        // This gives ~2 visible symbols/frame (60 symbols/s raw) with ~26-38% structural erasures
-        // from the frame dead gap. TX repeats the frame so some copies may align better.
-        // NOT a verified decodable mode; use to measure erasure/BER/PER/SNR.
-        spFec.setSelection(0)          // 1/2 rate (more tolerant of erasures)
-        spMod.setSelection(1)          // RS-GAP2
-        etBitMs.setText("7")
+        etBitMs.setText("20")
         etExp.setText("300")
         etIso.setText("400")
         etFps.setText("30")
         etRepeat.setText("8")
-        spPayloadMode.setSelection(1)  // Text message
+        spPayloadMode.setSelection(1)
         etPayload.setText("SOS")
-        log("2SYM/FRAME GAP2 preset: RS-GAP2, 7ms slot, 1/2 FEC, 30fps, repeat=8, SOS text. " +
-            "Cycle=2 data slots (14ms) + 19.33ms idle gap per 33.33ms frame. " +
-            "Experimental - short repeated packets; measure BER/PER/SNR/erasures.")
+        log("RS-OOK 1sym/frame preset: RS-OOK, 20ms slot, 1/2 FEC, 30fps, repeat=8, SOS text.")
+    }
+
+    private fun applyGapAware2SymPreset() {
+        // 2sym/frame RS-GAP2 preset (A34 30fps rolling shutter).
+        spFec.setSelection(0)          // 1/2
+        spMod.setSelection(1)          // RS-GAP2
+        spRll.setSelection(0)          // 4B5B baseline (camera-aware adaptive selectable)
+        etBitMs.setText("10")
+        etExp.setText("300")
+        etIso.setText("400")
+        etFps.setText("30")
+        etRepeat.setText("8")
+        spPayloadMode.setSelection(1)  // Text
+        etPayload.setText("SOS")
+        log("2SYM/FRAME GAP2 preset: RS-GAP2 10ms 1/2 30fps repeat=8 SOS RLL=4B5B (select Adaptive/Manchester to A/B).")
+    }
+
+    private fun applyRsOok1SymPreset() {
+        spFec.setSelection(0)
+        spMod.setSelection(0) // RS-OOK
+        etBitMs.setText("20")
+        etExp.setText("300")
+        etIso.setText("400")
+        etFps.setText("30")
+        etRepeat.setText("8")
+        spPayloadMode.setSelection(1)
+        etPayload.setText("SOS")
+        log("RS-OOK 1sym/frame preset: RS-OOK, 20ms slot, 1/2 FEC, 30fps, repeat=8, SOS text.")
     }
 
     private fun payloadBits(): List<Int> {
@@ -253,9 +331,10 @@ class MainActivity : Activity() {
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
         val repeats = (etRepeat.text.toString().toIntOrNull() ?: 1).coerceIn(1, 100)
+        val rll = selectedRllCodec()
         val frame = UflashLink.buildFrame(payload, punc,
             mod == UflashRx.MOD_ROLLING || mod == UflashRx.MOD_ROLLING_GAP2,
-            mod == UflashRx.MOD_ROLLING_GAP2)
+            mod == UflashRx.MOD_ROLLING_GAP2, rll)
         // 4-PPM uses four bit-period sub-slots per two frame bits, i.e. two slots per bit.
         val onAirMs = when (mod) {
             "4-PPM" -> frame.size * 2L * bitPeriod
@@ -271,7 +350,9 @@ class MainActivity : Activity() {
         val totalMs = onAirMs * repeats + gapMs * (repeats - 1).coerceAtLeast(0)
         log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s/frame " +
             "@ ${slotBps.toInt()} slots/s, ${payloadBps.toInt()} payload bps/frame, " +
-            "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod, repeats=$repeats, " +
+            "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod, rll=${rll.params.name}, " +
+            "ambientLux=${"%.1f".format(effectiveAmbientLux())} manual=${manualAmbientLux()!=null} " +
+            "gamma=${AdaptiveRll.gamma} weber=${AdaptiveRll.weberFraction} kMap=${AdaptiveRll.kDark}/${AdaptiveRll.kMid}/${AdaptiveRll.kBright}, repeats=$repeats, " +
             "interFrameGapMs=$gapMs, estTotal=${totalMs / 1000.0}s")
         Thread {
             tx.cancel = false
@@ -279,11 +360,9 @@ class MainActivity : Activity() {
             val framePeriodNs = 33_333_333L
             for (r in 1..repeats) {
                 if (tx.cancel) break
-                // For GAP2 no-sync mode: rotate cycle phase across repeats so one repeat aligns
-                // the 2 data slots with the 20.57ms RX readout window.
+                // Manual calibration step 2: fixed phase chosen from step 1 sweep (4ms decoded SOS).
                 val phaseOffsetNs = if (mod == UflashRx.MOD_ROLLING_GAP2) {
-                    val phases = 3
-                    ((r - 1) % phases).toLong() * (framePeriodNs / phases)
+                    4_000_000L
                 } else 0L
                 log("TX_REPEAT start $r/$repeats" + if (mod == UflashRx.MOD_ROLLING_GAP2) " phase=${phaseOffsetNs/1_000_000}ms" else "")
                 val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
@@ -299,6 +378,37 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    private fun selectedRxSize(): Size? {
+        val s = rxSizes.getOrNull(rxSizeSpinner.selectedItemPosition) ?: return null
+        return when {
+            s.startsWith("1280x720") -> null // preserve existing default selection logic
+            s.startsWith("1440x1080") -> Size(1440, 1080)
+            s.startsWith("1920x1080") -> Size(1920, 1080)
+            s.startsWith("960x720") -> Size(960, 720)
+            s.startsWith("800x600") -> Size(800, 600)
+            s.startsWith("640x480") -> Size(640, 480)
+            else -> null
+        }
+    }
+
+    private fun dumpCapabilities() {
+        val camId = camIds.getOrNull(rxSpinner.selectedItemPosition) ?: camIds.firstOrNull() ?: "0"
+        Thread {
+            try { CamCapabilityProbe.dump(this, camId) { s -> log(s) } }
+            catch (e: Exception) { log("CAP dump failed: ${e.message}") }
+        }.start()
+    }
+
+    private fun probeSkews() {
+        val camId = camIds.getOrNull(rxSpinner.selectedItemPosition) ?: camIds.firstOrNull() ?: "0"
+        val sizes = listOf(
+            Size(640, 480), Size(720, 480), Size(960, 720), Size(1280, 720),
+            Size(1440, 1080), Size(1920, 1080), Size(1440, 1440), Size(2880, 2160)
+        )
+        log("SKEW_PROBE starting for cam=$camId sizes=${sizes.map { "${it.width}x${it.height}" }}")
+        CamCapabilityProbe.probeSkews(this, camId, sizes, { s -> log(s) }) { }
+    }
+
     private fun startRx() {
         val punc = punctureFor[spFec.selectedItemPosition]
         val reference = payloadBits()
@@ -307,13 +417,27 @@ class MainActivity : Activity() {
             1 -> "text"
             else -> "hex"
         }
-        log("RX_REFERENCE source=$refSource bits=${reference.size} crc16=${Crc16.compute(reference)}")
+        val rll = selectedRllCodec()
+        val omega = etOmega.text.toString().trim().toDoubleOrNull() ?: 0.5
+        val b = etBurst.text.toString().split(",").map { it.trim() }
+        val burstCfg = BurstMetricConfig(
+            alpha = b.getOrNull(0)?.toDoubleOrNull() ?: 1.0,
+            beta = b.getOrNull(1)?.toDoubleOrNull() ?: 0.25,
+            window = b.getOrNull(2)?.toIntOrNull() ?: 16,
+            unreliableAbs = b.getOrNull(3)?.toIntOrNull() ?: 20,
+            enabled = (b.getOrNull(4)?.toIntOrNull() ?: 1) != 0
+        )
+        rx.omega = omega
+        rx.burstCfg = burstCfg
+        log("RX_REFERENCE source=$refSource bits=${reference.size} crc16=${Crc16.compute(reference)} rll=${rll.params.name} ambientLux=${"%.1f".format(effectiveAmbientLux())} manual=${manualAmbientLux()!=null} gamma=${AdaptiveRll.gamma} weber=${AdaptiveRll.weberFraction} kMap=${AdaptiveRll.kDark}/${AdaptiveRll.kMid}/${AdaptiveRll.kBright} omega=$omega burst=alpha=${burstCfg.alpha},beta=${burstCfg.beta},w=${burstCfg.window},unrel=${burstCfg.unreliableAbs},en=${burstCfg.enabled}")
         rx.start(
             camIds[rxSpinner.selectedItemPosition],
             etExp.text.toString().toLongOrNull() ?: 300L,
             etIso.text.toString().toIntOrNull() ?: 100,
             etFps.text.toString().toIntOrNull() ?: 30,
-            bitPeriod, punc, modulation, reference.size, reference
+            bitPeriod, punc, modulation, reference.size, reference,
+            targetSize = selectedRxSize(),
+            rll = rll
         ) { bits ->
             runOnUiThread {
                 val m = rx.metricsSnapshot()
@@ -404,6 +528,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         offlineHandler.removeCallbacks(offlineHeartbeat)
         if (wakeLock?.isHeld == true) wakeLock?.release()
+        try { if (::hsProbe.isInitialized) hsProbe.stop() } catch (_: Exception) {}
+        try { if (::n60Probe.isInitialized) n60Probe.stop() } catch (_: Exception) {}
         log("SESSION_END elapsed_session_ms=${sessionLog.sessionDurationMs()} offlineArmed=$offlineArmed")
         super.onDestroy()
     }
