@@ -63,9 +63,11 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
             slotMs = bitPeriodMs
             slots = bits
         }
+        // Stable RS-OOK 1sym/frame: use actual 30fps frame period to avoid TX/RX clock drift.
+        val slotNsOverride = if (modulation == "RS-OOK" && bitPeriodMs in 30L..34L) 33_333_333L else slotMs * 1_000_000L
 
         fun slotTimeNs(i: Int): Long {
-            if (!gap2) return i.toLong() * slotMs * 1_000_000L
+            if (!gap2) return i.toLong() * slotNsOverride
             val cycle = i / 2
             val pos = i % 2
             val t = cycle.toLong() * framePeriodNs + phaseOffsetNs + pos.toLong() * slotMs * 1_000_000L
@@ -76,9 +78,10 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
         val startNs = System.nanoTime() + 100_000_000L
         val totalMs = if (gap2) {
             (logicalSpanNs(slots.size, slotMs * 1_000_000L, framePeriodNs) / 1_000_000L)
-        } else slots.size * slotMs
+        } else (slots.size.toLong() * slotNsOverride) / 1_000_000L
         val gapMs = if (gap2) (framePeriodNs / 1_000_000L - 2 * slotMs) else 0L
-        log("TX: ${slots.size} slots @ ${slotMs}ms/slot, est ${totalMs}ms (${modulation}" +
+        val slotLabel = if (slotNsOverride % 1_000_000L == 0L) "${slotNsOverride / 1_000_000L}ms" else "${slotNsOverride / 1_000_000.0}ms"
+        log("TX: ${slots.size} slots @ $slotLabel/slot, est ${totalMs}ms (${modulation}" +
             (if (gap2) ", gap2 cycle=${2 * slotMs + gapMs}ms gap=${gapMs}ms phase=${phaseOffsetNs/1_000_000}ms" else "") + ")")
 
         var lastState = false
@@ -110,7 +113,7 @@ class UflashTx(ctx: Context, private val log: (String) -> Unit) {
             }
             // Hold last slot duration then turn off (so last symbol has full width).
             if (!cancel && slots.isNotEmpty()) {
-                val lastEnd = startNs + slotTimeNs(slots.size - 1) + slotMs * 1_000_000L
+                val lastEnd = startNs + slotTimeNs(slots.size - 1) + slotNsOverride
                 sleepUntil(lastEnd)
                 setTorch(false)
             }

@@ -261,21 +261,21 @@ class MainActivity : Activity() {
     private fun applyRollingPreset() {
         spFec.setSelection(0)          // 1/2 rate
         spMod.setSelection(0)          // RS-OOK
-        etBitMs.setText("20")
+        etBitMs.setText("33")          // 1 symbol per camera frame at 30fps (stable)
         etExp.setText("300")
-        etIso.setText("400")
+        etIso.setText("800")
         etFps.setText("30")
-        etRepeat.setText("8")
+        etRepeat.setText("0")          // 0 = continuous until Stop TX
         spPayloadMode.setSelection(1)
         etPayload.setText("SOS")
-        log("RS-OOK 1sym/frame preset: RS-OOK, 20ms slot, 1/2 FEC, 30fps, repeat=8, SOS text.")
+        log("STABLE preset (white-paper path): RS-OOK 33ms 1sym/frame, 1/2 FEC, 4B5B, 30fps, repeat=continuous, SOS. GAP2 is experimental.")
     }
 
     private fun applyGapAware2SymPreset() {
-        // 2sym/frame RS-GAP2 preset (A34 30fps rolling shutter).
+        // EXPERIMENTAL: phase-fragile on A34. Kept for A/B only.
         spFec.setSelection(0)          // 1/2
         spMod.setSelection(1)          // RS-GAP2
-        spRll.setSelection(0)          // 4B5B baseline (camera-aware adaptive selectable)
+        spRll.setSelection(0)          // 4B5B baseline
         etBitMs.setText("10")
         etExp.setText("300")
         etIso.setText("400")
@@ -283,20 +283,20 @@ class MainActivity : Activity() {
         etRepeat.setText("8")
         spPayloadMode.setSelection(1)  // Text
         etPayload.setText("SOS")
-        log("2SYM/FRAME GAP2 preset: RS-GAP2 10ms 1/2 30fps repeat=8 SOS RLL=4B5B (select Adaptive/Manchester to A/B).")
+        log("EXPERIMENTAL GAP2 preset: RS-GAP2 10ms 1/2 30fps repeat=8 SOS RLL=4B5B (phase-fragile; not stable path).")
     }
 
     private fun applyRsOok1SymPreset() {
         spFec.setSelection(0)
         spMod.setSelection(0) // RS-OOK
-        etBitMs.setText("20")
+        etBitMs.setText("33")
         etExp.setText("300")
-        etIso.setText("400")
+        etIso.setText("800")
         etFps.setText("30")
-        etRepeat.setText("8")
+        etRepeat.setText("0")
         spPayloadMode.setSelection(1)
         etPayload.setText("SOS")
-        log("RS-OOK 1sym/frame preset: RS-OOK, 20ms slot, 1/2 FEC, 30fps, repeat=8, SOS text.")
+        log("STABLE RS-OOK preset: 33ms 1sym/frame, 1/2 FEC, 30fps, repeat=continuous, SOS.")
     }
 
     private fun payloadBits(): List<Int> {
@@ -330,7 +330,9 @@ class MainActivity : Activity() {
         lastSent = payload
         val punc = punctureFor[spFec.selectedItemPosition]
         val mod = modulation
-        val repeats = (etRepeat.text.toString().toIntOrNull() ?: 1).coerceIn(1, 100)
+        val repeatRaw = (etRepeat.text.toString().toIntOrNull() ?: 1)
+        val continuous = repeatRaw <= 0
+        val repeats = if (continuous) Int.MAX_VALUE else repeatRaw.coerceIn(1, 1000)
         val rll = selectedRllCodec()
         val frame = UflashLink.buildFrame(payload, punc,
             mod == UflashRx.MOD_ROLLING || mod == UflashRx.MOD_ROLLING_GAP2,
@@ -347,34 +349,35 @@ class MainActivity : Activity() {
         val slotBps = if (mod == "4-PPM") 2000.0 / (4L * bitPeriod) else 1000.0 / bitPeriod
         val payloadBps = if (onAirMs > 0L) payload.size * 1000.0 / onAirMs else 0.0
         val gapMs = 500L
-        val totalMs = onAirMs * repeats + gapMs * (repeats - 1).coerceAtLeast(0)
+        val totalMs = if (continuous) Long.MAX_VALUE else onAirMs * repeats + gapMs * (repeats - 1).coerceAtLeast(0)
         log("TX: ${payload.size} payload bits -> ${frame.size} on-air bits, ~${onAirMs / 1000.0}s/frame " +
             "@ ${slotBps.toInt()} slots/s, ${payloadBps.toInt()} payload bps/frame, " +
             "FEC=${fecOptions[spFec.selectedItemPosition]}, mod=$mod, rll=${rll.params.name}, " +
             "ambientLux=${"%.1f".format(effectiveAmbientLux())} manual=${manualAmbientLux()!=null} " +
-            "gamma=${AdaptiveRll.gamma} weber=${AdaptiveRll.weberFraction} kMap=${AdaptiveRll.kDark}/${AdaptiveRll.kMid}/${AdaptiveRll.kBright}, repeats=$repeats, " +
-            "interFrameGapMs=$gapMs, estTotal=${totalMs / 1000.0}s")
+            "gamma=${AdaptiveRll.gamma} weber=${AdaptiveRll.weberFraction} kMap=${AdaptiveRll.kDark}/${AdaptiveRll.kMid}/${AdaptiveRll.kBright}, repeats=${if (continuous) "continuous" else repeats.toString()}, " +
+            "interFrameGapMs=$gapMs, estTotal=${if (continuous) "continuous" else (totalMs / 1000.0).toString() + "s"}")
         Thread {
             tx.cancel = false
             var totalSentMs = 0L
             val framePeriodNs = 33_333_333L
-            for (r in 1..repeats) {
-                if (tx.cancel) break
-                // Manual calibration step 2: fixed phase chosen from step 1 sweep (4ms decoded SOS).
-                val phaseOffsetNs = if (mod == UflashRx.MOD_ROLLING_GAP2) {
-                    4_000_000L
-                } else 0L
-                log("TX_REPEAT start $r/$repeats" + if (mod == UflashRx.MOD_ROLLING_GAP2) " phase=${phaseOffsetNs/1_000_000}ms" else "")
+            var r = 0
+            while (!tx.cancel && (continuous || r < repeats)) {
+                r++
+                // GAP2 is experimental/phase-fragile; stable path should use RS-OOK continuous repeat.
+                val phaseOffsetNs = if (mod == UflashRx.MOD_ROLLING_GAP2) 4_000_000L else 0L
+                log("TX_REPEAT start $r/${if (continuous) "∞" else repeats}" + if (mod == UflashRx.MOD_ROLLING_GAP2) " phase=${phaseOffsetNs/1_000_000}ms" else "")
                 val ms = tx.transmit(frame, bitPeriod, mod, { done, total ->
-                    runOnUiThread { progress.progress = (100 * ((r - 1) * total + done) / maxOf(1, total * repeats)).toInt() }
+                    runOnUiThread {
+                        progress.progress = if (continuous) (100 * done / maxOf(1, total)) else (100 * ((r - 1) * total + done) / maxOf(1, total * repeats)).toInt()
+                    }
                 }, resetCancel = false, framePeriodNs = framePeriodNs, phaseOffsetNs = phaseOffsetNs)
                 totalSentMs += ms
-                log("TX_REPEAT done $r/$repeats in ${ms}ms")
-                if (r < repeats && !tx.cancel) {
+                log("TX_REPEAT done $r/${if (continuous) "∞" else repeats} in ${ms}ms")
+                if (!tx.cancel && (continuous || r < repeats)) {
                     try { Thread.sleep(gapMs) } catch (_: InterruptedException) {}
                 }
             }
-            log("TX done repeats=$repeats totalMs=$totalSentMs")
+            log("TX done repeats=$r totalMs=$totalSentMs")
         }.start()
     }
 

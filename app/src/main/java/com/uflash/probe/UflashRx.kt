@@ -98,6 +98,8 @@ class UflashRx(
     @Volatile private var fpsEst = 0.0
     @Volatile private var threshold = 128.0
     @Volatile private var swing = 0.0
+    @Volatile private var rsWarmLo = 0.0   // calibrated OFF warm-fraction (paper OOK low level)
+    @Volatile private var rsWarmHi = 0.0   // calibrated ON warm-fraction (paper OOK high level)
     @Volatile private var contrast = 0.0
     @Volatile private var decodedCount = 0
     @Volatile private var lastDecoded = ""
@@ -136,6 +138,8 @@ class UflashRx(
     private val rowSamples = ArrayList<RowSample>()
     @Volatile private var lockedT = -1L
     @Volatile private var lockedScore = 0
+    private var prevSoft: IntArray? = null
+    private var prevSoftT0: Long = -1L
     private var stripRow = -1.0
     @Volatile private var decodeBusy = false
     private val lumaWindow = ArrayDeque<Int>()
@@ -190,9 +194,15 @@ class UflashRx(
         } else -1
         onDecoded = onDecodedFn
         bitPeriodNs = bitPeriodMs * 1_000_000L
+        // Stable RS-OOK path: align 1-symbol-per-frame to actual camera frame period to avoid drift.
+        if (modulation == MOD_ROLLING && bitPeriodMs in 30L..34L && fps > 0) {
+            bitPeriodNs = 1_000_000_000L / fps.toLong()
+            log("RS-OOK frame-aligned slot: ${bitPeriodNs / 1_000_000.0}ms (from ${fps}fps)")
+        }
         subPeriodNs = maxOf(1L, bitPeriodMs) * 1_000_000L
         epochNs = -1L
         softBuf.clear(); rowSamples.clear(); lumaWindow.clear()
+        prevSoft = null; prevSoftT0 = -1L
         lockedT = -1L; lockedScore = 0
         decodedCount = 0
         decodeAttempts = 0L
@@ -602,6 +612,7 @@ class UflashRx(
         val rowsPerChunk = maxOf(4, (chunkMs * 1_000_000.0 / rowNs).toInt())
         var r0 = 0
         var added = 0
+        val frameFracs = ArrayList<Double>()
         while (r0 < height) {
             val r1 = minOf(height, r0 + rowsPerChunk)
             var best = prof[r0]
@@ -617,11 +628,13 @@ class UflashRx(
             val centerRow = (r0 + r1) / 2.0
             val t = frameStart + (centerRow * rowNs).toLong()
             val nRows = (r1 - r0).coerceAtLeast(1)
+            frameFracs.add(warm.toDouble() / nRows)
             rowSamples.add(RowSample(t, best.toInt(), warm, nRows,
                 (rSum / nRows).toInt(), (gSum / nRows).toInt(), (bSum / nRows).toInt()))
             added++
             r0 = r1
         }
+        updateRsWarmCalib(frameFracs, peak, span)
         if (++rollingFrames % 30 == 0) {
             diagnostic("RS frame n=$rollingFrames skew=${skewNs / 1e6}ms " +
                 "rowNs=${rowNs}ns chunks=$added total=${rowSamples.size} " +
@@ -709,6 +722,7 @@ class UflashRx(
             val last = frameSamples.lastOrNull()
             if (last != null) merge(last, pending!!) else frameSamples.add(pending!!)
         }
+        updateRsWarmCalib(frameSamples.map { it.warm.toDouble() / it.rows.coerceAtLeast(1) }, peak, span)
         rowSamples.addAll(frameSamples)
         val added = frameSamples.size
 
@@ -832,13 +846,37 @@ class UflashRx(
         return ((cycles + 2) * 2).coerceAtLeast(0)
     }
 
-    /** One soft RS-OOK observation from a slot sample; ambiguous partial stripes become erasures. */
+    /**
+     * Paper Eq.18-21 style balanced OOK soft decision: tau is the midpoint of the calibrated
+     * ON/OFF warm-fraction levels and swing is their separation, so HIGH/LOW are symmetric
+     * (+/-110) and a constant-ON false lock cannot outscore a true alternating preamble.
+     * Levels are estimated from LED-present rolling-shutter frames (inferred calibration).
+     */
+    private fun updateRsWarmCalib(fracs: List<Double>, peak: Float, frameSwing: Float) {
+        if (peak < 35.0f || frameSwing < 20.0f || fracs.size < 8) return
+        val sorted = fracs.sorted()
+        val lo = sorted[(sorted.size * 0.10).toInt()].coerceIn(0.0, 1.0)
+        val hi = sorted[(sorted.size * 0.90).toInt()].coerceIn(0.0, 1.0)
+        if (hi - lo < 0.12) return
+        rsWarmLo = 0.9 * rsWarmLo + 0.1 * lo
+        rsWarmHi = 0.9 * rsWarmHi + 0.1 * hi
+    }
+
     private fun softOfRsSample(smp: RowSample, localTau255: Double? = null): Int {
         if (smp.rows <= 0) return 0
         val frac = smp.warm.toDouble() / smp.rows
         if (frac > 0.10 && frac < 0.25) return 0
-        val tau = localTau255 ?: (0.12 * 255.0 + ambientOffset)
-        return softFromLuma((255.0 * frac).toInt(), tau, 255.0)
+        if (localTau255 != null) return softFromLuma((255.0 * frac).toInt(), localTau255, 255.0)
+        val tau: Double
+        val sw: Double
+        if (rsWarmHi - rsWarmLo >= 0.12) {
+            tau = 0.5 * (rsWarmLo + rsWarmHi) * 255.0 + ambientOffset
+            sw = (rsWarmHi - rsWarmLo) * 255.0
+        } else {
+            tau = 0.12 * 255.0 + ambientOffset
+            sw = 255.0
+        }
+        return softFromLuma((255.0 * frac).toInt(), tau, sw)
     }
 
     private fun localRsTau255(samples: List<RowSample>, idx: Int): Double {
@@ -976,7 +1014,15 @@ class UflashRx(
             }
             var i = lo
             val stop = t0 + needNs
-            var score = 0
+            // Zero-mean the known marker template: PREAMBLE_GAP2 has 20 ones / 4 zeros and the
+            // OOK preamble+START has 16 ones / 8 zeros, so a raw +1/-1 correlation rewards a
+            // constant-ON false lock. Subtracting the template mean removes that DC bias.
+            val ones = (0 until markerBits).count { k ->
+                k >= UflashFrame.PREAMBLE_BITS ||
+                    (if (isGap2()) UflashFrame.PREAMBLE_GAP2[k] == 1 else k % 2 == 0)
+            }
+            val meanWant = (2.0 * ones - markerBits) / markerBits
+            var score = 0.0
             while (i < samples.size && samples[i].t < stop) {
                 val smp = samples[i]
                 val v = if (rollingShutter) {
@@ -986,10 +1032,10 @@ class UflashRx(
                     if (smp.r >= 0) softFromChannels(smp.r, smp.g, smp.b, localTau, sw)
                     else softFromLuma(smp.luma, localTau, sw)
                 }
-                score += expectedAt(smp.t - t0) * v
+                score += (expectedAt(smp.t - t0) - meanWant) * v
                 i++
             }
-            return score
+            return score.toInt()
         }
 
         // Lock to the real preamble once. Re-searching the tail would eventually find a
@@ -1027,7 +1073,13 @@ class UflashRx(
             }
             peaks.sortByDescending { it.first }
             diagnostic("preamble search best=$bestScore t=$bestT span=${(lastT - firstT) / 1_000_000}ms")
-            if (bestScore < 600) return
+            // Keep old GAP2 threshold to preserve known-good behavior; RS-OOK may score lower.
+            val minScore = when {
+                isGap2() -> 600
+                rollingShutter -> 250
+                else -> 600
+            }
+            if (bestScore < minScore) return
             var chosenT = bestT
             var chosenScore = bestScore
             if (isGap2()) {
@@ -1081,6 +1133,21 @@ class UflashRx(
         if (maxBits < 40) return
         val soft = ArrayList<Int>(maxBits)
         for (k in 0 until maxBits) soft.add(slotValue(t0, k))
+        // Repeat-combine (white-paper path): average soft observations from consecutive failed
+        // attempts at the same lock phase to improve SNR/erasure recovery for repeated frames.
+        val prev = prevSoft
+        if (prev != null && prev.size == soft.size && kotlin.math.abs(t0 - prevSoftT0) <= bp / 2) {
+            for (i in soft.indices) {
+                val a = prev[i]
+                val b = soft[i]
+                soft[i] = when {
+                    a == 0 -> b
+                    b == 0 -> a
+                    else -> ((a + b) / 2).coerceIn(-127, 127)
+                }
+            }
+            diagnostic("soft-combined with previous attempt (same phase)")
+        }
         softBuf = soft
         val erasures = soft.count { it == 0 }
         lastSoftBits = soft.size
@@ -1171,6 +1238,8 @@ class UflashRx(
             cameraHandler.post {
                 rowSamples.clear()
                 softBuf.clear()
+                prevSoft = null
+                prevSoftT0 = -1L
                 epochNs = frameTs
                 lockedT = -1L
                 lockedScore = 0
@@ -1187,12 +1256,19 @@ class UflashRx(
                 (decodeAttempts >= 2 && erasureRate > 0.40) ||
                 (decodeAttempts >= 3 && erasureRate > 0.15) ||
                 (decodeAttempts >= 8) // wrong phase / bad lock: let next repeated TX phase try
+            if (!shouldReset) {
+                // Keep soft evidence for repeat-combining on next attempt.
+                prevSoft = softBuf.toIntArray()
+                prevSoftT0 = t0
+            }
             if (shouldReset) {
                 diagnostic("RX reset after failed decode (attempts=$decodeAttempts erasureRate=${"%.3f".format(erasureRate)} softBits=${softBuf.size})")
                 decodeAttempts = 0L
                 cameraHandler.post {
                     rowSamples.clear()
                     softBuf.clear()
+                    prevSoft = null
+                    prevSoftT0 = -1L
                     epochNs = frameTs
                     lockedT = -1L
                     lockedScore = 0
